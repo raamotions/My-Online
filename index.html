@@ -175,6 +175,26 @@
   </div>
 </div>
 
+<!-- PILIH FILE UNDUH -->
+<div id="dlModal" class="modal hidden" role="dialog" aria-modal="true">
+  <div class="modal-box">
+    <div class="modal-head">
+      <strong>Unduh file</strong>
+      <button id="dlClose" class="icon-btn" type="button" aria-label="Tutup">✕</button>
+    </div>
+    <p class="muted small-note">Centang file yang ingin diunduh. Jika lebih dari satu, hasilnya dibungkus dalam satu file ZIP.</p>
+    <div class="dl-tools">
+      <button id="dlAll" class="btn ghost small" type="button">Pilih semua</button>
+      <button id="dlNone" class="btn ghost small" type="button">Kosongkan</button>
+    </div>
+    <div id="dlList"></div>
+    <div class="modal-foot">
+      <button id="dlCancel" class="btn ghost" type="button">Batal</button>
+      <button id="dlGo" class="btn red" type="button">⬇ Unduh</button>
+    </div>
+  </div>
+</div>
+
 <!-- RIWAYAT -->
 <div id="histModal" class="modal hidden" role="dialog" aria-modal="true">
   <div class="modal-box">

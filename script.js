@@ -350,14 +350,7 @@ async function activate(id, scroll) {
   if (!buf) { toast('Data file tidak ditemukan.'); return; }
   let p;
   try { p = await parseWorkbook(buf); } catch (e) { console.error(e); toast('Gagal membuka file.'); return; }
-  if (!meta.ver) {            // data lama (format A:I) -> format baru
-    const e2 = {};
-    for (const [k, val] of Object.entries(meta.edits || {})) {
-      const [ri, c] = k.split(':');
-      if (c === '4') e2[ri + ':' + COL_NAME] = val; else if (c === '6') e2[ri + ':' + COL_DESC] = val;
-    }
-    meta.edits = e2; meta.undo = []; meta.ver = 2;
-  }
+  migrateMeta(meta);
   const orig = p.rows.map(r => r.v.slice());
   for (const [k, val] of Object.entries(meta.edits || {})) {
     const [ri, c] = k.split(':').map(Number);
@@ -517,36 +510,123 @@ function setCellXml(xml, ref, text) {
   return xml.slice(0, rowTagEnd + 1 + insertAt) + cell + xml.slice(rowTagEnd + 1 + insertAt);
 }
 
-async function downloadXlsx() {
-  if (!state.zip) return;
+const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+const tick = () => new Promise(r => setTimeout(r, 30));
+const dateTag = () => { const d = new Date(), p2 = x => String(x).padStart(2, '0'); return `${p2(d.getDate())}${p2(d.getMonth() + 1)}${p2(d.getFullYear() % 100)}`; };
+const orderOf = id => metas.slice().sort((a, b) => a.createdAt - b.createdAt).findIndex(m => m.id === id) + 1;
+const nameFor = id => `Produk-Tiktok-MyOnline-${dateTag()}` + (metas.length > 1 ? `-${orderOf(id)}` : '') + '.xlsx';
+
+function migrateMeta(meta) {          // data lama (format A:I) -> format baru
+  if (meta.ver) return;
+  const e2 = {};
+  for (const [k, val] of Object.entries(meta.edits || {})) {
+    const [ri, c] = k.split(':');
+    if (c === '4') e2[ri + ':' + COL_NAME] = val; else if (c === '6') e2[ri + ':' + COL_DESC] = val;
+  }
+  meta.edits = e2; meta.undo = []; meta.ver = 2;
+}
+
+// bahan untuk membuat xlsx: file aktif pakai data langsung, file lain dibaca dari penyimpanan
+async function ctxFor(id) {
+  if (id === state.id) return state;
+  const meta = metas.find(m => m.id === id);
+  migrateMeta(meta);
+  const buf = await st('get', 'blobs', id);
+  const p = await parseWorkbook(buf);
+  const orig = p.rows.map(r => r.v.slice());
+  for (const [k, val] of Object.entries(meta.edits || {})) {
+    const [ri, c] = k.split(':').map(Number);
+    if (p.rows[ri]) p.rows[ri].v[c] = val;
+  }
+  return { zip: p.zip, sheetPath: p.sheetPath, sheetXml: p.sheetXml, rows: p.rows, orig, colLetters: p.colLetters };
+}
+
+async function buildXlsx(id) {
+  const c = await ctxFor(id);
   const edits = new Map();
-  let n = 0;
-  state.rows.forEach((row, ri) => {
-    for (const c of [COL_NAME, COL_DESC]) {
-      if (row.v[c] === state.orig[ri][c]) continue;
+  let n = 0, bad = 0;
+  c.rows.forEach((row, ri) => {
+    if (nameBad(row.v[COL_NAME])) bad++;
+    for (const col of [COL_NAME, COL_DESC]) {
+      if (row.v[col] === c.orig[ri][col]) continue;
       n++;
-      for (const rn of row.rowNums) edits.set(state.colLetters[c] + rn, row.v[c]);
+      for (const rn of row.rowNums) edits.set(c.colLetters[col] + rn, row.v[col]);
     }
   });
-  toast('Menyiapkan file…');
-  await new Promise(r => setTimeout(r, 30));
-  state.zip.file(state.sheetPath, applyEditsXml(state.sheetXml, edits));
-  const blob = await state.zip.generateAsync({
-    type: 'blob', compression: 'DEFLATE',
-    mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  });
-  const d = new Date(), p2 = x => String(x).padStart(2, '0');
-  const order = metas.slice().sort((a, b) => a.createdAt - b.createdAt).findIndex(m => m.id === state.id) + 1;
-  const name = `Produk-Tiktok-MyOnline-${p2(d.getDate())}${p2(d.getMonth() + 1)}${p2(d.getFullYear() % 100)}` +
-               (metas.length > 1 ? `-${order}` : '') + '.xlsx';
+  c.zip.file(c.sheetPath, applyEditsXml(c.sheetXml, edits));
+  const blob = await c.zip.generateAsync({ type: 'blob', compression: 'DEFLATE', mimeType: XLSX_MIME });
+  return { blob, n, bad };
+}
+
+function saveBlob(blob, name) {
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob); a.download = name;
   document.body.appendChild(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
-  logAdd(n ? `Diunduh (${fmt(n)} sel berubah)` : 'Diunduh (tanpa perubahan)'); scheduleSave();
-  const bad = badCount();
-  toast((n ? `Diunduh: ${name} (${fmt(n)} sel berubah)` : 'Diunduh (belum ada perubahan).') +
-        (bad ? ` ⚠ ${fmt(bad)} nama produk tidak valid (maks ${NAME_MAX} karakter) — TikTok bisa menolaknya.` : ''));
+  setTimeout(() => URL.revokeObjectURL(a.href), 8000);
+}
+
+let downloading = false;
+async function downloadIds(ids) {
+  if (!ids.length || downloading) return;
+  downloading = true;
+  try {
+    toast('Menyiapkan file…'); await tick();
+    const res = [];
+    for (let i = 0; i < ids.length; i++) {
+      if (ids.length > 1) { toast(`Menyiapkan ${i + 1} / ${ids.length}…`); await tick(); }
+      res.push({ id: ids[i], ...(await buildXlsx(ids[i])) });
+    }
+    let label;
+    if (res.length === 1) {
+      label = nameFor(res[0].id);
+      saveBlob(res[0].blob, label);
+    } else {
+      const z = new JSZip();
+      res.forEach(r => z.file(nameFor(r.id), r.blob));
+      label = `Produk-Tiktok-MyOnline-${dateTag()}.zip`;
+      saveBlob(await z.generateAsync({ type: 'blob', compression: 'STORE' }), label);
+    }
+    for (const r of res) {
+      const text = r.n ? `Diunduh (${fmt(r.n)} sel berubah)` : 'Diunduh (tanpa perubahan)';
+      if (r.id === state.id) { logAdd(text); scheduleSave(); }
+      else {
+        const m = metas.find(x => x.id === r.id);
+        m.log = (m.log || []).concat({ t: Date.now(), text }).slice(-100);
+        await st('put', 'files', m);
+      }
+    }
+    const totalN = res.reduce((a, r) => a + r.n, 0);
+    const badFiles = res.filter(r => r.bad), totalBad = badFiles.reduce((a, r) => a + r.bad, 0);
+    toast((res.length === 1 ? `Diunduh: ${label} (${fmt(totalN)} sel berubah)` : `${res.length} file diunduh dalam ${label}`) +
+          (totalBad ? ` ⚠ ${fmt(totalBad)} nama produk tidak valid (maks ${NAME_MAX} karakter)` +
+                      (badFiles.length > 1 ? ` di ${badFiles.length} file` : '') + ' — TikTok bisa menolaknya.' : ''));
+  } catch (err) {
+    console.error(err); toast('Gagal menyiapkan file unduhan.');
+  } finally { downloading = false; }
+}
+const downloadXlsx = () => downloadIds([state.id]);
+
+/* ---------- pop up pilih file untuk diunduh ---------- */
+function dlSelected() { return $$('#dlList input:checked').map(x => x.value); }
+function dlUpdate() {
+  const n = dlSelected().length;
+  const go = $('#dlGo');
+  go.disabled = !n;
+  go.textContent = n > 1 ? `⬇ Unduh ${n} file (ZIP)` : n === 1 ? '⬇ Unduh 1 file' : '⬇ Unduh';
+}
+function openDl() {
+  const list = metas.slice().sort((a, b) => a.createdAt - b.createdAt);
+  $('#dlList').innerHTML = list.map(m => {
+    const ch = m.id === state.id ? changedCount() : (m.changed || 0);
+    return `<label class="dl-item"><input type="checkbox" value="${m.id}" checked>
+      <span class="dl-txt"><span class="dl-name">${esc(m.name)}${m.id === state.id ? ' <em class="pill">dibuka</em>' : ''}</span>
+      <span class="dl-meta">${fmt(m.rowsCount)} produk · ${ch ? `<b>${fmt(ch)} sel berubah</b>` : 'belum diubah'}</span></span></label>`;
+  }).join('');
+  dlUpdate();
+  $('#dlModal').classList.remove('hidden');
+}
+function onDownloadClick() {
+  if (metas.length > 1) openDl(); else downloadIds([state.id]);
 }
 
 /* ---------- perubahan & undo ---------- */
@@ -1056,7 +1136,14 @@ function bind() {
   $('#search').addEventListener('input', debounce(e => { state.filter = e.target.value; applyFilter(); }, 200));
   $('#btnBulk').onclick = openBulk;
   $('#btnUndo').onclick = undo;
-  $('#btnDownload').onclick = downloadXlsx;
+  $('#btnDownload').onclick = onDownloadClick;
+  const dl = $('#dlModal');
+  $('#dlClose').onclick = $('#dlCancel').onclick = () => dl.classList.add('hidden');
+  dl.addEventListener('click', e => { if (e.target === dl) dl.classList.add('hidden'); });
+  $('#dlList').addEventListener('change', dlUpdate);
+  $('#dlAll').onclick = () => { $$('#dlList input').forEach(x => { x.checked = true; }); dlUpdate(); };
+  $('#dlNone').onclick = () => { $$('#dlList input').forEach(x => { x.checked = false; }); dlUpdate(); };
+  $('#dlGo').onclick = () => { const ids = dlSelected(); dl.classList.add('hidden'); downloadIds(ids); };
 
   $('#pager').addEventListener('click', e => {
     const id = e.target.id;
@@ -1121,7 +1208,7 @@ function bind() {
   if (isStandalone()) $('#btnInstall').classList.add('hidden');
 
   document.addEventListener('keydown', e => {
-    if (e.key === 'Escape') { closeCell(); help.classList.add('hidden'); hist.classList.add('hidden'); }
+    if (e.key === 'Escape') { closeCell(); help.classList.add('hidden'); hist.classList.add('hidden'); $('#dlModal').classList.add('hidden'); }
     if (state.bulk.open && e.target.tagName !== 'TEXTAREA' && (e.altKey)) {
       if (e.key === 'ArrowRight') goTo(state.bulk.idx + 1);
       if (e.key === 'ArrowLeft') goTo(state.bulk.idx - 1);
@@ -1146,7 +1233,7 @@ function bind() {
     const bt = e.target.closest('[data-a]'); if (!bt) return;
     const id = bt.closest('.h-item').dataset.id;
     if (bt.dataset.a === 'open') { await activate(id, true); hist.classList.add('hidden'); }
-    if (bt.dataset.a === 'dl') { if (state.id !== id) await activate(id, false); await downloadXlsx(); renderHist(); }
+    if (bt.dataset.a === 'dl') { await downloadIds([id]); renderHist(); }
     if (bt.dataset.a === 'del') await deleteFile(id);
   });
 
