@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<meta name="description" content="My Online - ubah massal nama produk dan deskripsi dari file Excel.">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="My Online">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<title>My Online</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" type="image/png" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <h1 class="logo" data-text="My Online">My Online</h1>
+    <span class="tagline">Ubah massal produk dari Excel</span>
+  </div>
+  <button id="btnInstall" class="btn ghost small" type="button">Pasang di HP</button>
+</header>
+
+<main id="main">
+
+  <!-- 1. UPLOAD -->
+  <section class="card" id="uploadCard">
+    <label class="drop" id="drop" for="fileInput">
+      <input id="fileInput" type="file" accept=".xlsx,.xlsm,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet">
+      <span class="drop-icon" aria-hidden="true">⬆</span>
+      <span class="drop-title">Upload file Excel (.xlsx)</span>
+      <span class="drop-sub">Ketuk di sini, atau tarik file ke sini</span>
+    </label>
+    <div class="fileinfo hidden" id="fileInfo">
+      <div class="fi-text">
+        <strong id="fiName">-</strong>
+        <span id="fiMeta">-</span>
+      </div>
+      <label class="btn ghost small" for="fileInput">Ganti file</label>
+    </div>
+  </section>
+
+  <!-- 2. TABEL -->
+  <section id="workArea" class="hidden">
+    <div class="toolbar">
+      <input id="search" class="input" type="search" placeholder="Cari di tabel…" autocomplete="off">
+      <div class="tb-actions">
+        <button id="btnBulk" class="btn primary" type="button">✎ Ubah Massal</button>
+        <button id="btnUndo" class="btn ghost" type="button" disabled>↶ Undo</button>
+        <button id="btnDownload" class="btn red" type="button">⬇ Unduh Excel</button>
+      </div>
+    </div>
+    <div class="statline" id="statLine"></div>
+
+    <div class="table-wrap" id="tableWrap"><table id="table"></table></div>
+
+    <div class="pager" id="pager"></div>
+  </section>
+
+  <p class="foot">My Online · data diproses di perangkat Anda, tidak diunggah ke server mana pun.</p>
+</main>
+
+<!-- 3. PANEL UBAH MASSAL -->
+<aside id="bulk" class="sheet hidden" aria-label="Ubah massal">
+  <div class="sheet-head">
+    <div class="sheet-title">
+      <strong>Ubah Massal</strong>
+      <span id="bkSummary" class="muted">Isi kata yang dicari</span>
+    </div>
+    <div class="sheet-btns">
+      <button id="bkCollapse" class="icon-btn" type="button" aria-label="Kecilkan / besarkan">▾</button>
+      <button id="bkClose" class="icon-btn" type="button" aria-label="Tutup">✕</button>
+    </div>
+  </div>
+
+  <div class="sheet-mini" id="bkMini">
+    <button class="btn ghost small" data-nav="prev" type="button">‹</button>
+    <span class="nav-count" data-navcount>0 / 0</span>
+    <button class="btn ghost small" data-nav="next" type="button">›</button>
+    <button class="btn primary small" data-act="one" type="button">Terapkan ini</button>
+  </div>
+
+  <div class="sheet-body" id="bkBody">
+    <div class="field">
+      <span class="lbl">Kolom yang diubah</span>
+      <div class="seg" id="segTarget">
+        <button type="button" data-val="4" class="on">Nama Produk <small>(E)</small></button>
+        <button type="button" data-val="6">Deskripsi <small>(G)</small></button>
+      </div>
+    </div>
+
+    <div class="field">
+      <span class="lbl">Aksi</span>
+      <div class="seg" id="segMode">
+        <button type="button" data-val="replace" class="on">Ganti kata</button>
+        <button type="button" data-val="delete">Hapus kata</button>
+      </div>
+    </div>
+
+    <div class="field">
+      <label class="lbl" for="bkFind">Kata yang dicari</label>
+      <input id="bkFind" class="input" type="text" placeholder="Contoh: Yamaha, Honda, Suzuki" autocomplete="off" autocapitalize="off">
+      <span class="hint">Pisahkan dengan koma untuk banyak kata sekaligus.</span>
+    </div>
+
+    <div class="field" id="replField">
+      <label class="lbl" for="bkRepl">Diganti dengan</label>
+      <input id="bkRepl" class="input" type="text" placeholder="Kata baru (kosong = hapus kata)" autocomplete="off">
+    </div>
+
+    <details class="opts">
+      <summary>Opsi lanjutan</summary>
+      <label class="chk"><input type="checkbox" id="optCase" checked> Abaikan huruf besar/kecil</label>
+      <label class="chk"><input type="checkbox" id="optWhole"> Hanya kata utuh</label>
+      <label class="chk" id="optHtmlRow"><input type="checkbox" id="optHtml" checked> Abaikan tag HTML &amp; link (aman)</label>
+      <label class="chk" id="optTidyRow"><input type="checkbox" id="optTidy" checked> Rapikan spasi saat menghapus</label>
+    </details>
+
+    <div id="bkResult" class="result hidden">
+      <div class="kwlist" id="bkKw"></div>
+
+      <div class="matchcard" id="bkCard">
+        <div class="mc-head">
+          <span id="bkWhere">-</span>
+          <span class="nav-count" data-navcount>0 / 0</span>
+        </div>
+        <div class="mc-line"><span class="tag">Sebelum</span><div id="bkBefore" class="mc-text"></div></div>
+        <div class="mc-line"><span class="tag red">Sesudah</span><div id="bkAfter" class="mc-text"></div></div>
+      </div>
+
+      <div class="navrow">
+        <button class="btn ghost" data-nav="prev" type="button">‹ Sebelumnya</button>
+        <button class="btn ghost" data-nav="next" type="button">Berikutnya ›</button>
+      </div>
+      <div class="navrow">
+        <button class="btn primary" data-act="one" type="button" id="bkOne">Terapkan yang ini</button>
+        <button class="btn red" data-act="all" type="button" id="bkAll">Terapkan semua</button>
+      </div>
+    </div>
+
+    <p id="bkEmpty" class="empty hidden"></p>
+  </div>
+</aside>
+
+<!-- DETAIL SEL -->
+<div id="cellModal" class="modal hidden" role="dialog" aria-modal="true">
+  <div class="modal-box">
+    <div class="modal-head">
+      <strong id="cmTitle">Sel</strong>
+      <button id="cmClose" class="icon-btn" type="button" aria-label="Tutup">✕</button>
+    </div>
+    <textarea id="cmText" class="input area" spellcheck="false"></textarea>
+    <div class="modal-foot">
+      <button id="cmCancel" class="btn ghost" type="button">Batal</button>
+      <button id="cmSave" class="btn primary" type="button">Simpan</button>
+    </div>
+  </div>
+</div>
+
+<!-- BANTUAN PASANG -->
+<div id="helpModal" class="modal hidden" role="dialog" aria-modal="true">
+  <div class="modal-box">
+    <div class="modal-head">
+      <strong>Pasang di HP</strong>
+      <button id="hpClose" class="icon-btn" type="button" aria-label="Tutup">✕</button>
+    </div>
+    <div class="help">
+      <p><b>Android (Chrome):</b> buka menu ⋮ → <i>Instal aplikasi</i> / <i>Tambahkan ke layar utama</i>.</p>
+      <p><b>iPhone (Safari):</b> ketuk tombol Bagikan → <i>Tambahkan ke Layar Utama</i>.</p>
+      <p class="muted">Aplikasi harus dibuka lewat alamat web (https://…) agar bisa dipasang. Setelah terpasang, aplikasi tetap bisa dipakai tanpa internet.</p>
+    </div>
+    <div class="modal-foot"><button id="hpOk" class="btn primary" type="button">Mengerti</button></div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden" role="status"></div>
+
+<script src="vendor/jszip.min.js"></script>
+<script src="script.js"></script>
+</body>
+</html>
