@@ -10,10 +10,11 @@ const COL_NAME = 4, COL_DESC = 6;     // E, G
 const DATA_START = 6;                 // data produk mulai baris 6
 const TAG_RE = /<\/?[a-zA-Z!][^>]*>/g;
 const WORD = /[\p{L}\p{N}_]/u;
+const NAME_MAX = 255, NAME_MIN = 25;   // batas panjang nama produk TikTok
 const NS_R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
 
 const state = {
-  id: null, log: [], saveText: '', dirtyAt: 0,
+  id: null, log: [], saveText: '', dirtyAt: 0, onlyBad: false,
   fileName: '', zip: null, sheetPath: '', sheetXml: '',
   headers: [], rows: [], orig: [], undo: [],
   filter: '', view: [], page: 1, pageSize: 50,
@@ -26,6 +27,7 @@ const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(
 const escRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const fmt = n => n.toLocaleString('id-ID');
 const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
+const nameBad = v => v.length > NAME_MAX || (v.length > 0 && v.length < NAME_MIN);
 const colIdx = letters => { let n = 0; for (const ch of letters) n = n * 26 + ch.charCodeAt(0) - 64; return n - 1; };
 
 let toastTimer;
@@ -216,7 +218,7 @@ async function activate(id, scroll) {
     if (p.rows[ri]) p.rows[ri].v[c] = val;
   }
   Object.assign(state, {
-    id, fileName: meta.name, zip: p.zip, sheetPath: p.sheetPath, sheetXml: p.sheetXml, headers: p.headers,
+    onlyBad: false, id, fileName: meta.name, zip: p.zip, sheetPath: p.sheetPath, sheetXml: p.sheetXml, headers: p.headers,
     rows: p.rows, orig, undo: meta.undo || [], log: meta.log || [], filter: '', page: meta.page || 1,
     saveText: meta.changed ? '✓ Tersimpan otomatis' : '',
   });
@@ -351,7 +353,9 @@ async function downloadXlsx() {
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 4000);
   logAdd(n ? `Diunduh (${fmt(n)} sel berubah)` : 'Diunduh (tanpa perubahan)'); scheduleSave();
-  toast(n ? `Diunduh: ${name} (${fmt(n)} sel berubah)` : 'Diunduh (belum ada perubahan).');
+  const bad = badCount();
+  toast((n ? `Diunduh: ${name} (${fmt(n)} sel berubah)` : 'Diunduh (belum ada perubahan).') +
+        (bad ? ` ⚠ ${fmt(bad)} nama produk tidak valid (maks ${NAME_MAX} karakter) — TikTok bisa menolaknya.` : ''));
 }
 
 /* ---------- perubahan & undo ---------- */
@@ -391,6 +395,7 @@ function applyFilter(keepPage) {
   const q = state.filter.trim().toLowerCase();
   state.view = [];
   state.rows.forEach((r, ri) => {
+    if (state.onlyBad && !nameBad(r.v[COL_NAME])) return;
     if (!q || r.v.some(v => v.toLowerCase().includes(q))) state.view.push(ri);
   });
   const pages = Math.max(1, Math.ceil(state.view.length / state.pageSize));
@@ -425,7 +430,10 @@ function segmentsHtml(text, ms, cur, stripTags) {
   return html;
 }
 
+function badCount() { let n = 0; for (const r of state.rows) if (nameBad(r.v[COL_NAME])) n++; return n; }
+
 function renderTable() {
+  if (state.onlyBad && !badCount()) { state.onlyBad = false; applyFilter(true); return; }
   const b = state.bulk;
   const byRow = new Map();
   if (b.open) b.matches.forEach(m => { (byRow.get(m.ri) || byRow.set(m.ri, []).get(m.ri)).push(m); });
@@ -459,8 +467,10 @@ function renderTable() {
       const cls = ['cell', 'c-' + LETTERS[c]];
       if (c !== COL_NAME && c !== COL_DESC) cls.push('nowrap');
       if (changed) cls.push('changed');
+      const isBad = c === COL_NAME && nameBad(raw);
+      if (isBad) cls.push('bad');
       if (isCur && c === b.col) cls.push('open');
-      h += `<td class="${cls.join(' ')}" data-c="${c}"><div class="clip">${inner}</div></td>`;
+      h += `<td class="${cls.join(' ')}" data-c="${c}"><div class="clip">${inner}</div>${isBad ? `<span class="lenbadge">${raw.length} / ${NAME_MAX} karakter</span>` : ''}</td>`;
     }
     h += '</tr>';
   }
@@ -472,11 +482,12 @@ function renderTable() {
   wrap.scrollLeft = sl; wrap.scrollTop = st;
 
   renderPager(total, pages, from, slice.length);
-  const ch = changedCount();
+  const ch = changedCount(), bad = badCount();
   $('#statLine').innerHTML =
     `<span><b>${fmt(state.rows.length)}</b> produk</span>` +
     (state.filter ? `<span>cocok pencarian: <b>${fmt(total)}</b></span>` : '') +
     `<span>sel berubah: <b class="${ch ? 'chg' : ''}">${fmt(ch)}</b></span>` +
+    (bad ? `<button type="button" class="warnchip" id="btnBad">⚠ ${fmt(bad)} nama tidak valid (maks ${NAME_MAX}, min ${NAME_MIN} karakter) · ${state.onlyBad ? 'tampilkan semua' : 'lihat'}</button>` : '') +
     `<span id="saveStat" class="save">${esc(state.saveText || '')}</span>`;
   $('#fiMeta').textContent = `${fmt(state.rows.length)} produk · kolom A–I`;
 }
@@ -684,6 +695,11 @@ function applyMatches(text, ms, repl, del, tidy, add, where) {
   return out + text.slice(pos);
 }
 
+function lenWarn() {
+  const n = badCount();
+  return n ? ` ⚠ ${fmt(n)} nama produk tidak valid (>${NAME_MAX} karakter).` : '';
+}
+
 function applyBulk(scope) {
   const b = state.bulk;
   if (!b.matches.length) return;
@@ -719,10 +735,10 @@ function applyBulk(scope) {
     const nx = b.matches.findIndex(m => m.ri > after.ri || (m.ri === after.ri && m.s >= after.s));
     b.idx = nx >= 0 ? nx : 0;
     if (b.matches.length) { showRow(b.matches[b.idx].ri); renderTable(); renderBulk(); scrollToCur(); }
-    toast(del ? 'Satu kata dihapus.' : add ? 'Satu kata ditambah.' : 'Satu kata diganti.', 'Undo', undo);
+    toast((del ? 'Satu kata dihapus.' : add ? 'Satu kata ditambah.' : 'Satu kata diganti.') + lenWarn(), 'Undo', undo);
   } else {
     recompute(false);
-    toast(`${fmt(count)} kata ${del ? 'dihapus' : add ? 'ditambah' : 'diganti'} di ${fmt(rec.length)} produk.`, 'Undo', undo);
+    toast(`${fmt(count)} kata ${del ? 'dihapus' : add ? 'ditambah' : 'diganti'} di ${fmt(rec.length)} produk.` + lenWarn(), 'Undo', undo);
   }
 }
 
@@ -774,7 +790,15 @@ function openCell(ri, c) {
   $('#cmTitle').textContent = `${LETTERS[c]}${state.rows[ri].n} · ${state.headers[c] || ''}`;
   editing.shown = c === COL_DESC ? htmlToText(state.rows[ri].v[c]) : state.rows[ri].v[c];
   $('#cmText').value = editing.shown;
+  updCount();
   $('#cellModal').classList.remove('hidden');
+}
+function updCount() {
+  const el = $('#cmCount');
+  if (!editing || editing.c !== COL_NAME) { el.textContent = ''; return; }
+  const n = $('#cmText').value.length;
+  el.textContent = `${n} / ${NAME_MAX} karakter` + (n > NAME_MAX ? ' — terlalu panjang' : n && n < NAME_MIN ? ' — terlalu pendek' : '');
+  el.style.color = nameBad($('#cmText').value) ? 'var(--red)' : '';
 }
 function closeCell() { $('#cellModal').classList.add('hidden'); editing = null; }
 function saveCell() {
@@ -849,6 +873,11 @@ function bind() {
   // modal
   $('#cmClose').onclick = $('#cmCancel').onclick = closeCell;
   $('#cmSave').onclick = saveCell;
+  $('#cmText').addEventListener('input', updCount);
+  $('#statLine').addEventListener('click', e => {
+    if (!e.target.closest('#btnBad')) return;
+    state.onlyBad = !state.onlyBad; applyFilter();
+  });
   $('#cellModal').addEventListener('click', e => { if (e.target.id === 'cellModal') closeCell(); });
   const help = $('#helpModal');
   $('#hpClose').onclick = $('#hpOk').onclick = () => help.classList.add('hidden');
