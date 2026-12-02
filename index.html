@@ -167,7 +167,7 @@
       <button id="cmClose" class="icon-btn" type="button" aria-label="Tutup">✕</button>
     </div>
     <textarea id="cmText" class="input area" spellcheck="false"></textarea>
-    <div id="cmCount" class="hint"></div>
+    <div class="cm-row"><div id="cmCount" class="hint"></div><button id="cmFix" class="btn ghost small hidden" type="button">✨ Sesuaikan</button></div>
     <div class="modal-foot">
       <button id="cmCancel" class="btn ghost" type="button">Batal</button>
       <button id="cmSave" class="btn primary" type="button">Simpan</button>
@@ -185,6 +185,19 @@
     <p class="muted small-note">Semua file &amp; perubahan tersimpan otomatis di perangkat ini. Aman jika halaman ter-refresh atau tertutup.</p>
     <div id="histList"></div>
     <div class="modal-foot"><button id="hsOk" class="btn primary" type="button">Tutup</button></div>
+  </div>
+</div>
+
+<!-- KONFIRMASI HAPUS -->
+<div id="confirmModal" class="modal hidden" role="alertdialog" aria-modal="true">
+  <div class="modal-box confirm">
+    <p id="cfText" class="cf-text">Apakah kamu yakin menghapus file ini?</p>
+    <p id="cfName" class="cf-name"></p>
+    <p class="muted cf-note">Perubahan yang belum diunduh akan hilang.</p>
+    <div class="cf-btns">
+      <button id="cfNo" class="cf-btn no" type="button" aria-label="Batal">✕</button>
+      <button id="cfYes" class="cf-btn yes" type="button" aria-label="Ya, hapus">✓</button>
+    </div>
   </div>
 </div>
 

@@ -28,6 +28,69 @@ const escRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const fmt = n => n.toLocaleString('id-ID');
 const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
 const nameBad = v => v.length > NAME_MAX || (v.length > 0 && v.length < NAME_MIN);
+/* ---------- saran penyesuaian nama (panjang 25–255) ---------- */
+const CONNECT = new Set(['/', '-', ',', '&', '+', 'untuk', 'dan', 'yang', 'dengan', 'dgn', 'cocok', 'buat', 'for']);
+const normW = w => w.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+function tidyName(s) {
+  s = s.replace(/\s+/g, ' ').replace(/(?:\s*\/\s*){2,}/g, ' / ').trim();
+  const t = s.split(' ');
+  while (t.length && CONNECT.has(t[t.length - 1].toLowerCase())) t.pop();
+  while (t.length && (t[0] === '/' || t[0] === '-' || t[0] === ',')) t.shift();
+  return t.join(' ');
+}
+function dedupePhrases(s) {            // "cocok untuk cocok untuk X" -> "cocok untuk X"
+  let prev;
+  do { prev = s; s = s.replace(/(^|\s)((?:\S+\s+){0,3}\S+)(?:\s+\2)+(?=\s|$)/gi, '$1$2'); } while (s !== prev);
+  return s;
+}
+function dedupeSegments(s) {           // "A / B / A" -> "A / B"
+  if (!s.includes('/')) return s;
+  const seen = new Set();
+  return s.split('/').map(x => x.trim()).filter(x => {
+    const k = x.toLowerCase(); if (!k || seen.has(k)) return false; seen.add(k); return true;
+  }).join(' / ');
+}
+function shortenName(name) {
+  let s = name.replace(/\s+/g, ' ').trim();
+  if (s.length <= NAME_MAX) return s;
+  s = tidyName(dedupePhrases(dedupeSegments(dedupePhrases(s))));          // 1) buang pengulangan
+  if (s.length <= NAME_MAX) return s;
+  let t = s.split(' '), len = s.length;                                   // 2) buang kata ganda dari belakang
+  const first = new Set(), dup = [];
+  t.forEach((w, i) => { const k = normW(w); if (!k) return; if (first.has(k)) dup.push(i); else first.add(k); });
+  const drop = new Set();
+  for (let j = dup.length - 1; j >= 0 && len > NAME_MAX; j--) { drop.add(dup[j]); len -= t[dup[j]].length + 1; }
+  s = tidyName(t.filter((_, i) => !drop.has(i)).join(' '));
+  if (s.length <= NAME_MAX) return s;
+  t = s.split(' ');                                                       // 3) potong di batas kata
+  while (t.length > 1 && t.join(' ').length > NAME_MAX) t.pop();
+  return tidyName(t.join(' '));
+}
+function lengthenName(name, v) {
+  let s = name.replace(/\s+/g, ' ').trim();
+  const has = w => s.toLowerCase().split(/[^\p{L}\p{N}]+/u).includes(normW(w));
+  const add = phrase => {
+    const ws = phrase.split(' ').filter(w => normW(w) && !has(w));
+    if (!ws.length) return;
+    const cand = s + ' ' + ws.join(' ');
+    if (cand.length <= NAME_MAX) s = cand;
+  };
+  const TARGET = 40;
+  const cat = (v[2] || '').replace(/\s*\(\d+\)\s*$/, '').trim();       // kategori tanpa kode
+  if (cat && s.length < TARGET) add(cat);
+  const brand = (v[3] || '').replace(/\s*\(\d+\)\s*$/, '').trim();
+  if (brand && !/tidak ada|no brand/i.test(brand) && s.length < TARGET) add(brand);
+  if (s.length < TARGET) {
+    const words = htmlToText(v[6] || '').replace(/\s+/g, ' ').trim().split(' ').slice(0, 14);
+    for (const w of words) { if (s.length >= TARGET) break; add(w); }
+  }
+  return s;
+}
+function suggestName(text, v) {
+  if (text.length > NAME_MAX) return shortenName(text);
+  if (text.trim().length < NAME_MIN) return lengthenName(text, v);
+  return text;
+}
 const colIdx = letters => { let n = 0; for (const ch of letters) n = n * 26 + ch.charCodeAt(0) - 64; return n - 1; };
 
 let toastTimer;
@@ -243,8 +306,22 @@ function resetUI() {
   if (state.bulk.open) closeBulk();
 }
 
+function askConfirm(text, name) {
+  return new Promise(res => {
+    $('#cfText').textContent = text;
+    $('#cfName').textContent = name || '';
+    const m = $('#confirmModal');
+    m.classList.remove('hidden');
+    const done = v => { m.classList.add('hidden'); m.onclick = null; $('#cfYes').onclick = $('#cfNo').onclick = null; res(v); };
+    $('#cfYes').onclick = () => done(true);
+    $('#cfNo').onclick = () => done(false);
+    m.onclick = e => { if (e.target === m) done(false); };
+  });
+}
+
 async function deleteFile(id) {
-  if (!confirm('Hapus file ini dari Riwayat? Perubahan yang belum diunduh akan hilang.')) return;
+  const m0 = metas.find(m => m.id === id);
+  if (!(await askConfirm('Apakah kamu yakin menghapus file ini?', m0 ? m0.name : ''))) return;
   if (state.id === id) state.id = null;
   await st('del', 'files', id); await st('del', 'blobs', id);
   metas = metas.filter(m => m.id !== id);
@@ -259,8 +336,9 @@ function renderTabs() {
   const t = $('#tabs');
   t.innerHTML = metas.slice().sort((a, b) => a.createdAt - b.createdAt).map(m => {
     const ch = m.id === state.id ? changedCount() : m.changed;
-    return `<button type="button" class="tab${m.id === state.id ? ' on' : ''}" data-id="${m.id}" title="${esc(m.name)}">` +
-           `<span class="tn">${esc(m.name)}</span>${ch ? '<i class="dot"></i>' : ''}</button>`;
+    return `<div class="tab${m.id === state.id ? ' on' : ''}" role="button" tabindex="0" data-id="${m.id}" title="${esc(m.name)}">` +
+           `<span class="tn">${esc(m.name)}</span>${ch ? '<i class="dot"></i>' : ''}` +
+           `<span class="tx" role="button" aria-label="Hapus file" title="Hapus file">✕</span></div>`;
   }).join('');
   const on = t.querySelector('.on');
   if (on) t.scrollLeft = Math.max(0, on.offsetLeft - 24);
@@ -347,7 +425,8 @@ async function downloadXlsx() {
     type: 'blob', compression: 'DEFLATE',
     mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   });
-  const name = state.fileName.replace(/\.(xlsx|xlsm)$/i, '') + (n ? '-edit' : '') + '.xlsx';
+  const d = new Date(), p2 = x => String(x).padStart(2, '0');
+  const name = `Produk-Tiktok-MyOnline-${p2(d.getDate())}${p2(d.getMonth() + 1)}${p2(d.getFullYear() % 100)}.xlsx`;
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob); a.download = name;
   document.body.appendChild(a); a.click(); a.remove();
@@ -470,7 +549,7 @@ function renderTable() {
       const isBad = c === COL_NAME && nameBad(raw);
       if (isBad) cls.push('bad');
       if (isCur && c === b.col) cls.push('open');
-      h += `<td class="${cls.join(' ')}" data-c="${c}"><div class="clip">${inner}</div>${isBad ? `<span class="lenbadge">${raw.length} / ${NAME_MAX} karakter</span>` : ''}</td>`;
+      h += `<td class="${cls.join(' ')}" data-c="${c}"><div class="clip">${inner}</div>${isBad ? `<span class="lenbadge">${raw.length} / ${NAME_MAX} karakter</span> <button type="button" class="fixbtn">✨ Sesuaikan</button>` : ''}</td>`;
     }
     h += '</tr>';
   }
@@ -487,6 +566,7 @@ function renderTable() {
     `<span><b>${fmt(state.rows.length)}</b> produk</span>` +
     (state.filter ? `<span>cocok pencarian: <b>${fmt(total)}</b></span>` : '') +
     `<span>sel berubah: <b class="${ch ? 'chg' : ''}">${fmt(ch)}</b></span>` +
+    (bad ? `<button type="button" class="warnchip fix" id="btnFixAll">✨ Sesuaikan semua</button>` : '') +
     (bad ? `<button type="button" class="warnchip" id="btnBad">⚠ ${fmt(bad)} nama tidak valid (maks ${NAME_MAX}, min ${NAME_MIN} karakter) · ${state.onlyBad ? 'tampilkan semua' : 'lihat'}</button>` : '') +
     `<span id="saveStat" class="save">${esc(state.saveText || '')}</span>`;
   $('#fiMeta').textContent = `${fmt(state.rows.length)} produk · kolom A–I`;
@@ -785,6 +865,36 @@ function textToHtml(text, orig) {
     .map(l => '<p>' + (l.trim() ? esc(l).replace(/&quot;/g, '"') : '<br>') + '</p>').join('');
   return paras + imgs.join('');
 }
+function afterEdit() {
+  if (state.bulk.open) recompute('keep'); else renderTable();
+}
+function fixOne(ri) {
+  const row = state.rows[ri], old = row.v[COL_NAME];
+  const nw = suggestName(old, row.v);
+  if (nw === old || nw.length < NAME_MIN && nw.length <= old.length) { toast('Tidak ada saran untuk nama ini. Edit manual ya.'); return; }
+  const rec = [];
+  setCell(ri, COL_NAME, nw, rec);
+  logAdd(`Sesuaikan nama baris ${row.n}: ${old.length} → ${nw.length} karakter`);
+  pushUndo(rec);
+  afterEdit();
+  toast(`Nama baris ${row.n} disesuaikan: ${old.length} → ${nw.length} karakter.`, 'Undo', undo);
+}
+function fixAll() {
+  const rec = []; let n = 0;
+  state.rows.forEach((row, ri) => {
+    const old = row.v[COL_NAME];
+    if (!nameBad(old)) return;
+    const nw = suggestName(old, row.v);
+    if (nw !== old) { setCell(ri, COL_NAME, nw, rec); n++; }
+  });
+  if (!n) { toast('Tidak ada saran otomatis. Edit manual ya.'); return; }
+  logAdd(`Sesuaikan otomatis ${fmt(n)} nama produk (maks ${NAME_MAX} / min ${NAME_MIN} karakter)`);
+  pushUndo(rec);
+  afterEdit();
+  const left = badCount();
+  toast(`${fmt(n)} nama disesuaikan.` + (left ? ` Sisa ${fmt(left)} perlu diedit manual.` : ' Semua nama sudah valid.'), 'Undo', undo);
+}
+
 function openCell(ri, c) {
   editing = { ri, c };
   $('#cmTitle').textContent = `${LETTERS[c]}${state.rows[ri].n} · ${state.headers[c] || ''}`;
@@ -795,10 +905,11 @@ function openCell(ri, c) {
 }
 function updCount() {
   const el = $('#cmCount');
-  if (!editing || editing.c !== COL_NAME) { el.textContent = ''; return; }
+  if (!editing || editing.c !== COL_NAME) { el.textContent = ''; $('#cmFix').classList.add('hidden'); return; }
   const n = $('#cmText').value.length;
   el.textContent = `${n} / ${NAME_MAX} karakter` + (n > NAME_MAX ? ' — terlalu panjang' : n && n < NAME_MIN ? ' — terlalu pendek' : '');
   el.style.color = nameBad($('#cmText').value) ? 'var(--red)' : '';
+  $('#cmFix').classList.toggle('hidden', !nameBad($('#cmText').value));
 }
 function closeCell() { $('#cellModal').classList.add('hidden'); editing = null; }
 function saveCell() {
@@ -844,6 +955,8 @@ function bind() {
   });
 
   $('#table').addEventListener('click', e => {
+    const fx = e.target.closest('.fixbtn');
+    if (fx) return fixOne(+fx.closest('tr').dataset.ri);
     const td = e.target.closest('td.cell');
     if (!td) return;
     openCell(+td.parentNode.dataset.ri, +td.dataset.c);
@@ -874,7 +987,13 @@ function bind() {
   $('#cmClose').onclick = $('#cmCancel').onclick = closeCell;
   $('#cmSave').onclick = saveCell;
   $('#cmText').addEventListener('input', updCount);
+  $('#cmFix').onclick = () => {
+    const t = $('#cmText').value, nw = suggestName(t, state.rows[editing.ri].v);
+    if (nw === t) { toast('Tidak ada saran untuk nama ini.'); return; }
+    $('#cmText').value = nw; updCount();
+  };
   $('#statLine').addEventListener('click', e => {
+    if (e.target.closest('#btnFixAll')) return fixAll();
     if (!e.target.closest('#btnBad')) return;
     state.onlyBad = !state.onlyBad; applyFilter();
   });
@@ -902,7 +1021,9 @@ function bind() {
   // tab file & riwayat
   $('#tabs').addEventListener('click', e => {
     const t = e.target.closest('.tab');
-    if (t && t.dataset.id !== state.id) activate(t.dataset.id, false);
+    if (!t) return;
+    if (e.target.closest('.tx')) return deleteFile(t.dataset.id);
+    if (t.dataset.id !== state.id) activate(t.dataset.id, false);
   });
   const hist = $('#histModal');
   $('#btnHist').onclick = () => { renderHist(); hist.classList.remove('hidden'); };
