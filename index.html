@@ -22,7 +22,10 @@
     <h1 class="logo" data-text="My Online">My Online</h1>
     <span class="tagline">Ubah massal produk dari Excel</span>
   </div>
-  <button id="btnInstall" class="btn ghost small" type="button">Pasang di HP</button>
+  <div class="top-actions">
+    <button id="btnHist" class="btn ghost small" type="button">🕘 Riwayat</button>
+    <button id="btnInstall" class="btn ghost small" type="button">Pasang</button>
+  </div>
 </header>
 
 <main id="main">
@@ -30,22 +33,23 @@
   <!-- 1. UPLOAD -->
   <section class="card" id="uploadCard">
     <label class="drop" id="drop" for="fileInput">
-      <input id="fileInput" type="file" accept=".xlsx,.xlsm,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet">
+      <input id="fileInput" type="file" multiple accept=".xlsx,.xlsm,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet">
       <span class="drop-icon" aria-hidden="true">⬆</span>
       <span class="drop-title">Upload file Excel (.xlsx)</span>
-      <span class="drop-sub">Ketuk di sini, atau tarik file ke sini</span>
+      <span class="drop-sub">Boleh pilih banyak file sekaligus · tersimpan otomatis</span>
     </label>
     <div class="fileinfo hidden" id="fileInfo">
       <div class="fi-text">
         <strong id="fiName">-</strong>
         <span id="fiMeta">-</span>
       </div>
-      <label class="btn ghost small" for="fileInput">Ganti file</label>
+      <label class="btn ghost small" for="fileInput">+ Tambah file</label>
     </div>
   </section>
 
   <!-- 2. TABEL -->
   <section id="workArea" class="hidden">
+    <div class="tabs" id="tabs"></div>
     <div class="toolbar">
       <input id="search" class="input" type="search" placeholder="Cari di tabel…" autocomplete="off">
       <div class="tb-actions">
@@ -167,6 +171,19 @@
       <button id="cmCancel" class="btn ghost" type="button">Batal</button>
       <button id="cmSave" class="btn primary" type="button">Simpan</button>
     </div>
+  </div>
+</div>
+
+<!-- RIWAYAT -->
+<div id="histModal" class="modal hidden" role="dialog" aria-modal="true">
+  <div class="modal-box">
+    <div class="modal-head">
+      <strong>Riwayat file</strong>
+      <button id="hsClose" class="icon-btn" type="button" aria-label="Tutup">✕</button>
+    </div>
+    <p class="muted small-note">Semua file &amp; perubahan tersimpan otomatis di perangkat ini. Aman jika halaman ter-refresh atau tertutup.</p>
+    <div id="histList"></div>
+    <div class="modal-foot"><button id="hsOk" class="btn primary" type="button">Tutup</button></div>
   </div>
 </div>
 

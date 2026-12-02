@@ -13,6 +13,7 @@ const WORD = /[\p{L}\p{N}_]/u;
 const NS_R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
 
 const state = {
+  id: null, log: [], saveText: '', dirtyAt: 0,
   fileName: '', zip: null, sheetPath: '', sheetXml: '',
   headers: [], rows: [], orig: [], undo: [],
   filter: '', view: [], page: 1, pageSize: 50,
@@ -55,87 +56,243 @@ function textOf(si) {
   return out;
 }
 
-async function loadFile(file) {
-  if (!/\.(xlsx|xlsm)$/i.test(file.name)) {
-    toast('Format harus .xlsx (Excel). File lama .xls belum didukung.');
-    return;
+async function parseWorkbook(buf) {
+  const zip = await JSZip.loadAsync(buf);
+  const wb = parseXml(await zip.file('xl/workbook.xml').async('string'));
+  const rels = parseXml(await zip.file('xl/_rels/workbook.xml.rels').async('string'));
+  const sheets = [...wb.getElementsByTagName('sheet')];
+  const sh = sheets.find(s => s.getAttribute('name') === 'Template') || sheets[0];
+  const rid = sh.getAttributeNS(NS_R, 'id') || sh.getAttribute('r:id');
+  const rel = [...rels.getElementsByTagName('Relationship')].find(r => r.getAttribute('Id') === rid);
+  const target = rel.getAttribute('Target');
+  const sheetPath = target.startsWith('/') ? target.slice(1) : 'xl/' + target.replace(/^\.\//, '');
+
+  const sst = [];
+  const ssFile = zip.file('xl/sharedStrings.xml');
+  if (ssFile) {
+    const ss = parseXml(await ssFile.async('string'));
+    for (const si of ss.getElementsByTagName('si')) sst.push(textOf(si));
   }
-  try {
-    const zip = await JSZip.loadAsync(await file.arrayBuffer());
-    const wb = parseXml(await zip.file('xl/workbook.xml').async('string'));
-    const rels = parseXml(await zip.file('xl/_rels/workbook.xml.rels').async('string'));
-    const sheets = [...wb.getElementsByTagName('sheet')];
-    const sh = sheets.find(s => s.getAttribute('name') === 'Template') || sheets[0];
-    const rid = sh.getAttributeNS(NS_R, 'id') || sh.getAttribute('r:id');
-    const rel = [...rels.getElementsByTagName('Relationship')].find(r => r.getAttribute('Id') === rid);
-    let target = rel.getAttribute('Target');
-    const sheetPath = target.startsWith('/') ? target.slice(1) : 'xl/' + target.replace(/^\.\//, '');
 
-    // shared strings
-    const sst = [];
-    const ssFile = zip.file('xl/sharedStrings.xml');
-    if (ssFile) {
-      const ss = parseXml(await ssFile.async('string'));
-      for (const si of ss.getElementsByTagName('si')) sst.push(textOf(si));
-    }
-
-    const sheetXml = await zip.file(sheetPath).async('string');
-    const doc = parseXml(sheetXml);
-    const grid = new Map();                      // rowNum -> array(9)
-    for (const row of doc.getElementsByTagName('row')) {
-      const rn = +row.getAttribute('r');
-      const arr = new Array(COLS).fill('');
-      for (const c of row.getElementsByTagName('c')) {
-        const m = /^([A-Z]+)(\d+)$/.exec(c.getAttribute('r'));
-        if (!m) continue;
-        const ci = colIdx(m[1]);
-        if (ci >= COLS) continue;
-        const t = c.getAttribute('t');
-        let val = '';
-        if (t === 'inlineStr') {
-          const is = c.getElementsByTagName('is')[0];
-          val = is ? textOf(is) : '';
-        } else {
-          const v = c.getElementsByTagName('v')[0];
-          val = v ? v.textContent : '';
-          if (t === 's') val = sst[+val] ?? '';
-        }
-        arr[ci] = val;
+  const sheetXml = await zip.file(sheetPath).async('string');
+  const doc = parseXml(sheetXml);
+  const grid = new Map();
+  for (const row of doc.getElementsByTagName('row')) {
+    const rn = +row.getAttribute('r');
+    const arr = new Array(COLS).fill('');
+    for (const c of row.getElementsByTagName('c')) {
+      const m = /^([A-Z]+)(\d+)$/.exec(c.getAttribute('r'));
+      if (!m) continue;
+      const ci = colIdx(m[1]);
+      if (ci >= COLS) continue;
+      const t = c.getAttribute('t');
+      let val = '';
+      if (t === 'inlineStr') {
+        const is = c.getElementsByTagName('is')[0];
+        val = is ? textOf(is) : '';
+      } else {
+        const v = c.getElementsByTagName('v')[0];
+        val = v ? v.textContent : '';
+        if (t === 's') val = sst[+val] ?? '';
       }
-      grid.set(rn, arr);
+      arr[ci] = val;
     }
-
-    const labelRow = grid.get(3) || grid.get(1) || new Array(COLS).fill('');
-    const keyRow = grid.get(1) || new Array(COLS).fill('');
-    state.headers = LETTERS.map((_, i) => labelRow[i] || keyRow[i] || '');
-
-    const rows = [];
-    const maxRow = Math.max(...grid.keys());
-    for (let r = DATA_START; r <= maxRow; r++) {
-      const arr = grid.get(r);
-      if (arr && arr.some(v => v !== '')) rows.push({ n: r, v: arr.slice() });
-    }
-
-    Object.assign(state, {
-      fileName: file.name, zip, sheetPath, sheetXml,
-      rows, orig: rows.map(r => r.v.slice()), undo: [],
-      filter: '', page: 1,
-    });
-    $('#search').value = '';
-    $('#fiName').textContent = file.name;
-    $('#uploadCard').classList.add('loaded');
-    $('#fileInfo').classList.remove('hidden');
-    $('#workArea').classList.remove('hidden');
-    if (!rows.length) toast('Tidak ada data produk di baris 6 ke bawah.');
-    else if ((keyRow[0] || '') !== 'product_id') toast('Format berbeda dari template, tetap ditampilkan.');
-    applyFilter();
-    if (state.bulk.open) recompute(true);
-    updateUndo();
-    $('#workArea').scrollIntoView({ behavior: 'smooth', block: 'start' });
-  } catch (err) {
-    console.error(err);
-    toast('Gagal membaca file. Pastikan file .xlsx yang valid.');
+    grid.set(rn, arr);
   }
+  const labelRow = grid.get(3) || grid.get(1) || new Array(COLS).fill('');
+  const keyRow = grid.get(1) || new Array(COLS).fill('');
+  const headers = LETTERS.map((_, i) => labelRow[i] || keyRow[i] || '');
+  const rows = [];
+  const maxRow = Math.max(...grid.keys());
+  for (let r = DATA_START; r <= maxRow; r++) {
+    const arr = grid.get(r);
+    if (arr && arr.some(v => v !== '')) rows.push({ n: r, v: arr.slice() });
+  }
+  return { zip, sheetPath, sheetXml, headers, rows, template: (keyRow[0] || '') === 'product_id' };
+}
+
+/* ---------- penyimpanan otomatis (IndexedDB, cadangan: memori) ---------- */
+let dbOK = true, dbp = null, metas = [], saveT = null;
+const mem = { files: new Map(), blobs: new Map() };
+const reqP = r => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+function openDB() {
+  if (dbp) return dbp;
+  dbp = new Promise((res, rej) => {
+    if (!window.indexedDB) return rej(new Error('IndexedDB tidak ada'));
+    const r = indexedDB.open('my-online', 1);
+    r.onupgradeneeded = () => { r.result.createObjectStore('files', { keyPath: 'id' }); r.result.createObjectStore('blobs'); };
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+    r.onblocked = () => rej(new Error('blocked'));
+  });
+  return dbp;
+}
+async function st(op, store, a, b) {
+  if (dbOK) {
+    try {
+      const d = await openDB();
+      if (op === 'all') return await reqP(d.transaction(store).objectStore(store).getAll());
+      if (op === 'get') return await reqP(d.transaction(store).objectStore(store).get(a));
+      const t = d.transaction(store, 'readwrite');
+      const os = t.objectStore(store);
+      if (op === 'put') (b === undefined ? os.put(a) : os.put(a, b)); else os.delete(a);
+      return await new Promise((res, rej) => { t.oncomplete = () => res(); t.onerror = t.onabort = () => rej(t.error); });
+    } catch (e) {
+      console.warn(e); dbOK = false;
+      toast('Penyimpanan otomatis tidak tersedia di browser ini (mode privat?).');
+    }
+  }
+  const m = mem[store];
+  if (op === 'all') return [...m.values()];
+  if (op === 'get') return m.get(a);
+  if (op === 'put') m.set(store === 'files' ? a.id : b, a); else m.delete(a);
+}
+
+const when = t => new Date(t).toLocaleString('id-ID', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+function logAdd(text) { state.log.push({ t: Date.now(), text }); if (state.log.length > 100) state.log.shift(); }
+function setSaveStatus(t) { state.saveText = t; const el = $('#saveStat'); if (el) el.textContent = t; }
+function scheduleSave() {
+  if (!state.id) return;
+  state.dirtyAt = Date.now();
+  setSaveStatus('Menyimpan…');
+  clearTimeout(saveT);
+  saveT = setTimeout(saveNow, 500);
+}
+async function saveNow() {
+  clearTimeout(saveT); saveT = null;
+  const id = state.id;
+  const m = id && metas.find(x => x.id === id);
+  if (!m) return;
+  const edits = {}; let n = 0;
+  state.rows.forEach((r, ri) => r.v.forEach((v, c) => { if (v !== state.orig[ri][c]) { edits[ri + ':' + c] = v; n++; } }));
+  Object.assign(m, { edits, changed: n, undo: state.undo.slice(-10), log: state.log.slice(-100), page: state.page,
+                     updatedAt: state.dirtyAt || m.updatedAt });
+  state.dirtyAt = 0;
+  await st('put', 'files', m);
+  if (state.id === id) setSaveStatus('✓ Tersimpan otomatis');
+  renderTabs();
+}
+
+async function addFiles(list) {
+  const files = [...list].filter(f => {
+    if (/\.(xlsx|xlsm)$/i.test(f.name)) return true;
+    toast(`"${f.name}" dilewati: harus berformat .xlsx`); return false;
+  });
+  let last = null, ok = 0;
+  for (const f of files) {
+    try {
+      const buf = await f.arrayBuffer();
+      const p = await parseWorkbook(buf);
+      const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+      const now = Date.now();
+      const meta = { id, name: f.name, size: f.size, rowsCount: p.rows.length, createdAt: now, updatedAt: now,
+                     changed: 0, edits: {}, undo: [], log: [{ t: now, text: 'File diunggah' }], page: 1 };
+      if (!p.template) meta.log.push({ t: now, text: 'Format berbeda dari template, tetap ditampilkan' });
+      await st('put', 'blobs', buf, id);
+      await st('put', 'files', meta);
+      metas.push(meta); last = id; ok++;
+    } catch (err) {
+      console.error(err);
+      toast(`Gagal membaca "${f.name}". Pastikan file .xlsx yang valid.`);
+    }
+  }
+  if (last) {
+    await activate(last, true);
+    if (ok > 1) toast(`${ok} file ditambahkan. Pindah file lewat tab di atas tabel.`);
+  }
+}
+
+async function activate(id, scroll) {
+  if (state.id && state.id !== id) await saveNow();
+  const meta = metas.find(m => m.id === id);
+  if (!meta) return;
+  const buf = await st('get', 'blobs', id);
+  if (!buf) { toast('Data file tidak ditemukan.'); return; }
+  let p;
+  try { p = await parseWorkbook(buf); } catch (e) { console.error(e); toast('Gagal membuka file.'); return; }
+  const orig = p.rows.map(r => r.v.slice());
+  for (const [k, val] of Object.entries(meta.edits || {})) {
+    const [ri, c] = k.split(':').map(Number);
+    if (p.rows[ri]) p.rows[ri].v[c] = val;
+  }
+  Object.assign(state, {
+    id, fileName: meta.name, zip: p.zip, sheetPath: p.sheetPath, sheetXml: p.sheetXml, headers: p.headers,
+    rows: p.rows, orig, undo: meta.undo || [], log: meta.log || [], filter: '', page: meta.page || 1,
+    saveText: meta.changed ? '✓ Tersimpan otomatis' : '',
+  });
+  try { localStorage.setItem('mo_active', id); } catch (e) {}
+  $('#search').value = '';
+  $('#fiName').textContent = meta.name;
+  $('#uploadCard').classList.add('loaded');
+  $('#fileInfo').classList.remove('hidden');
+  $('#workArea').classList.remove('hidden');
+  applyFilter(true);
+  if (state.bulk.open) recompute(true);
+  updateUndo(); renderTabs();
+  if (scroll) $('#workArea').scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function resetUI() {
+  Object.assign(state, { id: null, zip: null, rows: [], orig: [], undo: [], log: [], view: [], filter: '', page: 1 });
+  try { localStorage.removeItem('mo_active'); } catch (e) {}
+  $('#workArea').classList.add('hidden');
+  $('#uploadCard').classList.remove('loaded');
+  $('#fileInfo').classList.add('hidden');
+  if (state.bulk.open) closeBulk();
+}
+
+async function deleteFile(id) {
+  if (!confirm('Hapus file ini dari Riwayat? Perubahan yang belum diunduh akan hilang.')) return;
+  if (state.id === id) state.id = null;
+  await st('del', 'files', id); await st('del', 'blobs', id);
+  metas = metas.filter(m => m.id !== id);
+  if (!state.id) {
+    const next = metas.slice().sort((a, b) => b.updatedAt - a.updatedAt)[0];
+    if (next) await activate(next.id, false); else resetUI();
+  }
+  renderTabs(); renderHist();
+}
+
+function renderTabs() {
+  const t = $('#tabs');
+  t.innerHTML = metas.slice().sort((a, b) => a.createdAt - b.createdAt).map(m => {
+    const ch = m.id === state.id ? changedCount() : m.changed;
+    return `<button type="button" class="tab${m.id === state.id ? ' on' : ''}" data-id="${m.id}" title="${esc(m.name)}">` +
+           `<span class="tn">${esc(m.name)}</span>${ch ? '<i class="dot"></i>' : ''}</button>`;
+  }).join('');
+  const on = t.querySelector('.on');
+  if (on) t.scrollLeft = Math.max(0, on.offsetLeft - 24);
+}
+
+function renderHist() {
+  const box = $('#histList');
+  const list = metas.slice().sort((a, b) => b.updatedAt - a.updatedAt);
+  if (!list.length) { box.innerHTML = '<p class="empty">Belum ada file. Upload file Excel untuk mulai.</p>'; return; }
+  box.innerHTML = list.map(m => {
+    const act = m.id === state.id;
+    const ch = act ? changedCount() : m.changed;
+    const log = (act ? state.log : (m.log || [])).slice().reverse();
+    return `<div class="h-item${act ? ' on' : ''}" data-id="${m.id}">
+      <div class="h-main"><strong>${esc(m.name)}</strong>${act ? ' <em class="pill">Sedang dibuka</em>' : ''}
+        <span>${fmt(m.rowsCount)} produk · ${fmt(ch)} sel berubah</span>
+        <span>Diubah ${when(m.updatedAt)} · diunggah ${when(m.createdAt)}</span></div>
+      <div class="h-btns">${act ? '' : '<button class="btn primary small" data-a="open" type="button">Buka</button>'}
+        <button class="btn ghost small" data-a="dl" type="button">Unduh</button>
+        <button class="btn ghost small" data-a="del" type="button">Hapus</button></div>
+      <details><summary>Aktivitas (${log.length})</summary>
+        <ul>${log.map(l => `<li><time>${when(l.t)}</time> ${esc(l.text)}</li>`).join('')}</ul></details>
+    </div>`;
+  }).join('');
+}
+
+async function init() {
+  try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) {}
+  metas = (await st('all', 'files')) || [];
+  if (!metas.length) return;
+  let id = null;
+  try { id = localStorage.getItem('mo_active'); } catch (e) {}
+  if (!metas.find(m => m.id === id)) id = metas.slice().sort((a, b) => b.updatedAt - a.updatedAt)[0].id;
+  await activate(id, false);
 }
 
 /* ---------- tulis xlsx (ubah sel apa adanya, sisanya tidak disentuh) ---------- */
@@ -193,6 +350,7 @@ async function downloadXlsx() {
   a.href = URL.createObjectURL(blob); a.download = name;
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  logAdd(n ? `Diunduh (${fmt(n)} sel berubah)` : 'Diunduh (tanpa perubahan)'); scheduleSave();
   toast(n ? `Diunduh: ${name} (${fmt(n)} sel berubah)` : 'Diunduh (belum ada perubahan).');
 }
 
@@ -208,12 +366,15 @@ function pushUndo(rec) {
   state.undo.push(rec);
   if (state.undo.length > 40) state.undo.shift();
   updateUndo();
+  scheduleSave();
 }
 function undo() {
   const rec = state.undo.pop();
   if (!rec) return;
   for (let i = rec.length - 1; i >= 0; i--) state.rows[rec[i].ri].v[rec[i].c] = rec[i].old;
+  logAdd(`Undo: ${fmt(rec.length)} sel dikembalikan`);
   updateUndo();
+  scheduleSave();
   applyFilter(true);
   if (state.bulk.open) recompute(false);
   toast(`Undo: ${fmt(rec.length)} sel dikembalikan.`);
@@ -315,7 +476,8 @@ function renderTable() {
   $('#statLine').innerHTML =
     `<span><b>${fmt(state.rows.length)}</b> produk</span>` +
     (state.filter ? `<span>cocok pencarian: <b>${fmt(total)}</b></span>` : '') +
-    `<span>sel berubah: <b class="${ch ? 'chg' : ''}">${fmt(ch)}</b></span>`;
+    `<span>sel berubah: <b class="${ch ? 'chg' : ''}">${fmt(ch)}</b></span>` +
+    `<span id="saveStat" class="save">${esc(state.saveText || '')}</span>`;
   $('#fiMeta').textContent = `${fmt(state.rows.length)} produk · kolom A–I`;
 }
 
@@ -543,6 +705,13 @@ function applyBulk(scope) {
     groups.forEach((ms, ri) => setCell(ri, b.col, apply(state.rows[ri].v[b.col], ms), rec));
     count = b.matches.length;
   }
+  const what = b.kws.join(', ');
+  const colLbl = b.col === COL_NAME ? 'Nama Produk' : 'Deskripsi';
+  const act = del ? `Hapus "${what}"`
+    : add ? `Tambah "${repl}" ${b.pos === 'before' ? 'di depan' : 'di belakang'} "${what}"`
+    : `Ganti "${what}" → "${repl}"`;
+  logAdd(`${act} · ${colLbl} · ` + (scope === 'one'
+    ? `1 kata (baris ${state.rows[b.matches[b.idx].ri].n})` : `${fmt(count)} kata di ${fmt(rec.length)} produk`));
   pushUndo(rec);
 
   if (scope === 'one' && after) {
@@ -613,6 +782,7 @@ function saveCell() {
   const rec = [];
   const val = $('#cmText').value;
   if (val !== editing.shown) {
+    logAdd(`Edit manual ${LETTERS[editing.c]}${state.rows[editing.ri].n}`);
     setCell(editing.ri, editing.c, editing.c === COL_DESC ? textToHtml(val, state.rows[editing.ri].v[editing.c]) : val, rec);
   }
   pushUndo(rec);
@@ -629,11 +799,11 @@ const isStandalone = () => matchMedia('(display-mode: standalone)').matches || n
 /* ---------- event ---------- */
 function bind() {
   const fi = $('#fileInput');
-  fi.addEventListener('change', () => { if (fi.files[0]) loadFile(fi.files[0]); fi.value = ''; });
+  fi.addEventListener('change', () => { if (fi.files.length) addFiles([...fi.files]); fi.value = ''; });
   const drop = $('#drop');
   ['dragenter', 'dragover'].forEach(ev => document.addEventListener(ev, e => { e.preventDefault(); drop.classList.add('over'); }));
   ['dragleave', 'drop'].forEach(ev => document.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove('over'); }));
-  document.addEventListener('drop', e => { const f = e.dataTransfer && e.dataTransfer.files[0]; if (f) loadFile(f); });
+  document.addEventListener('drop', e => { const f = e.dataTransfer && e.dataTransfer.files; if (f && f.length) addFiles([...f]); });
 
   $('#search').addEventListener('input', debounce(e => { state.filter = e.target.value; applyFilter(); }, 200));
   $('#btnBulk').onclick = openBulk;
@@ -690,14 +860,31 @@ function bind() {
   if (isStandalone()) $('#btnInstall').classList.add('hidden');
 
   document.addEventListener('keydown', e => {
-    if (e.key === 'Escape') { closeCell(); help.classList.add('hidden'); }
+    if (e.key === 'Escape') { closeCell(); help.classList.add('hidden'); hist.classList.add('hidden'); }
     if (state.bulk.open && e.target.tagName !== 'TEXTAREA' && (e.altKey)) {
       if (e.key === 'ArrowRight') goTo(state.bulk.idx + 1);
       if (e.key === 'ArrowLeft') goTo(state.bulk.idx - 1);
     }
   });
-  window.addEventListener('beforeunload', e => {
-    if (state.rows.length && changedCount()) { e.preventDefault(); e.returnValue = ''; }
+  // simpan segera saat halaman ditutup / pindah aplikasi
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') saveNow(); });
+  window.addEventListener('pagehide', () => saveNow());
+
+  // tab file & riwayat
+  $('#tabs').addEventListener('click', e => {
+    const t = e.target.closest('.tab');
+    if (t && t.dataset.id !== state.id) activate(t.dataset.id, false);
+  });
+  const hist = $('#histModal');
+  $('#btnHist').onclick = () => { renderHist(); hist.classList.remove('hidden'); };
+  $('#hsClose').onclick = $('#hsOk').onclick = () => hist.classList.add('hidden');
+  hist.addEventListener('click', async e => {
+    if (e.target === hist) return hist.classList.add('hidden');
+    const bt = e.target.closest('[data-a]'); if (!bt) return;
+    const id = bt.closest('.h-item').dataset.id;
+    if (bt.dataset.a === 'open') { await activate(id, true); hist.classList.add('hidden'); }
+    if (bt.dataset.a === 'dl') { if (state.id !== id) await activate(id, false); await downloadXlsx(); renderHist(); }
+    if (bt.dataset.a === 'del') await deleteFile(id);
   });
 
   if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
@@ -706,6 +893,7 @@ function bind() {
 }
 
 bind();
+init();
 // untuk pengujian
-window.__MO = { state, loadFile, recompute, applyBulk, downloadXlsx };
+window.__MO = { state, addFiles, recompute, applyBulk, downloadXlsx };
 })();
