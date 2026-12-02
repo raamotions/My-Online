@@ -17,7 +17,7 @@ const state = {
   headers: [], rows: [], orig: [], undo: [],
   filter: '', view: [], page: 1, pageSize: 50,
   bulk: { open: false, collapsed: false, col: COL_NAME, mode: 'replace',
-          matches: [], idx: 0, counts: [], rowsCount: 0, kws: [], opts: {} },
+          matches: [], idx: 0, counts: [], rowsCount: 0, kws: [], opts: {}, pos: 'before' },
 };
 
 /* ---------- util ---------- */
@@ -443,16 +443,21 @@ function renderBulk() {
   const b = state.bulk;
   const has = b.kws.length > 0;
   const n = b.matches.length;
-  const del = b.mode === 'delete';
+  const del = b.mode === 'delete', add = b.mode === 'add';
+  const verb = del ? 'Hapus' : add ? 'Tambah' : 'Ganti';
+  const noop = add && !$('#bkRepl').value.trim();
   const colName = b.col === COL_NAME ? 'Nama Produk' : 'Deskripsi';
 
   $('#replField').classList.toggle('hidden', del);
+  $('#posField').classList.toggle('hidden', !add);
+  $('#bkReplLbl').textContent = add ? 'Kata yang ditambahkan' : 'Diganti dengan';
+  $('#bkRepl').placeholder = add ? 'Contoh: cocok untuk' : 'Kata baru (kosong = hapus kata)';
   $('#optHtmlRow').classList.toggle('hidden', b.col !== COL_DESC);
   $('#optTidyRow').classList.toggle('hidden', !del);
-  $('#bkOne').textContent = del ? 'Hapus yang ini' : 'Ganti yang ini';
-  $('#bkAll').textContent = (del ? 'Hapus semua' : 'Ganti semua') + (n ? ` (${fmt(n)})` : '');
-  $$('[data-act="one"]').forEach(x => { if (x.id !== 'bkOne') x.textContent = del ? 'Hapus ini' : 'Ganti ini'; x.disabled = !n; });
-  $('#bkAll').disabled = !n;
+  $('#bkOne').textContent = verb + ' yang ini';
+  $('#bkAll').textContent = verb + ' semua' + (n ? ` (${fmt(n)})` : '');
+  $$('[data-act="one"]').forEach(x => { if (x.id !== 'bkOne') x.textContent = verb + ' ini'; x.disabled = !n || noop; });
+  $('#bkAll').disabled = !n || noop;
   $$('[data-nav]').forEach(x => x.disabled = !n);
   $$('[data-navcount]').forEach(x => x.textContent = n ? `${b.idx + 1} / ${fmt(n)}` : '0 / 0');
 
@@ -487,18 +492,25 @@ function renderBulk() {
   const repl = $('#bkRepl').value;
   $('#bkWhere').textContent = `Baris ${row.n} · ${colName}`;
   $('#bkBefore').innerHTML = esc(pre) + '<mark>' + esc(m.t) + '</mark>' + esc(post);
-  $('#bkAfter').innerHTML = del
+  const addT = repl.trim();
+  $('#bkAfter').innerHTML = add
+    ? (b.pos === 'before'
+        ? esc(pre) + '<ins>' + esc(addT) + '</ins> ' + esc(m.t) + esc(post)
+        : esc(pre) + esc(m.t) + ' <ins>' + esc(addT) + '</ins>' + esc(post))
+    : del
     ? esc(pre) + '<del>' + esc(m.t) + '</del>' + esc(post)
     : esc(pre) + (repl ? '<ins>' + esc(repl) + '</ins>' : '<del>' + esc(m.t) + '</del>') + esc(post);
 }
 
 /* ---------- Ubah Massal: terapkan ---------- */
-function applyMatches(text, ms, repl, del, tidy) {
+function applyMatches(text, ms, repl, del, tidy, add, where) {
   let out = '', pos = 0;
   for (const m of ms) {
     out += text.slice(pos, m.s);
     let e = m.e;
-    if (del) {
+    if (add) {
+      out += where === 'after' ? m.t + ' ' + repl : repl + ' ' + m.t;
+    } else if (del) {
       if (tidy) {
         const atStart = out === '' || /\s$/.test(out);
         if (e < text.length && /\s/.test(text[e]) && atStart) e++;
@@ -513,20 +525,22 @@ function applyMatches(text, ms, repl, del, tidy) {
 function applyBulk(scope) {
   const b = state.bulk;
   if (!b.matches.length) return;
-  const del = b.mode === 'delete';
-  const repl = del ? '' : $('#bkRepl').value;
+  const del = b.mode === 'delete', add = b.mode === 'add';
+  const repl = del ? '' : add ? $('#bkRepl').value.trim() : $('#bkRepl').value;
+  if (add && !repl) { toast('Isi dulu kata yang ditambahkan.'); return; }
+  const apply = (t, ms) => applyMatches(t, ms, repl, del, b.opts.tidy, add, b.pos);
   const rec = [];
   let count = 0, after = null;
 
   if (scope === 'one') {
     const m = b.matches[b.idx];
-    setCell(m.ri, b.col, applyMatches(state.rows[m.ri].v[b.col], [m], repl, del, b.opts.tidy), rec);
+    setCell(m.ri, b.col, apply(state.rows[m.ri].v[b.col], [m]), rec);
     count = 1;
-    after = { ri: m.ri, s: m.s + (del ? 0 : repl.length) };
+    after = { ri: m.ri, s: m.s + (del ? 0 : add ? repl.length + 1 + m.t.length : repl.length) };
   } else {
     const groups = new Map();
     b.matches.forEach(m => { (groups.get(m.ri) || groups.set(m.ri, []).get(m.ri)).push(m); });
-    groups.forEach((ms, ri) => setCell(ri, b.col, applyMatches(state.rows[ri].v[b.col], ms, repl, del, b.opts.tidy), rec));
+    groups.forEach((ms, ri) => setCell(ri, b.col, apply(state.rows[ri].v[b.col], ms), rec));
     count = b.matches.length;
   }
   pushUndo(rec);
@@ -536,10 +550,10 @@ function applyBulk(scope) {
     const nx = b.matches.findIndex(m => m.ri > after.ri || (m.ri === after.ri && m.s >= after.s));
     b.idx = nx >= 0 ? nx : 0;
     if (b.matches.length) { showRow(b.matches[b.idx].ri); renderTable(); renderBulk(); scrollToCur(); }
-    toast(del ? 'Satu kata dihapus.' : 'Satu kata diganti.', 'Undo', undo);
+    toast(del ? 'Satu kata dihapus.' : add ? 'Satu kata ditambah.' : 'Satu kata diganti.', 'Undo', undo);
   } else {
     recompute(false);
-    toast(`${fmt(count)} kata ${del ? 'dihapus' : 'diganti'} di ${fmt(rec.length)} produk.`, 'Undo', undo);
+    toast(`${fmt(count)} kata ${del ? 'dihapus' : add ? 'ditambah' : 'diganti'} di ${fmt(rec.length)} produk.`, 'Undo', undo);
   }
 }
 
@@ -570,17 +584,37 @@ function toggleCollapse() {
 
 /* ---------- detail sel ---------- */
 let editing = null;
+const hasHtml = s => /<\/?[a-zA-Z!][^>]*>/.test(s);
+function htmlToText(h) {
+  if (!hasHtml(h)) return h;
+  const s = h.replace(/<br\s*\/?>/gi, '\n').replace(/<\/(p|div|li|h[1-6]|tr)>/gi, '\n')
+    .replace(TAG_RE, '');
+  const ta = document.createElement('textarea');
+  ta.innerHTML = s.replace(/</g, '&lt;');
+  return ta.value.replace(/\u00a0/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+}
+function textToHtml(text, orig) {
+  if (!hasHtml(orig)) return text;                       // aslinya teks biasa
+  const imgs = orig.match(/<img\b[^>]*>/gi) || [];       // gambar dipertahankan
+  const paras = text.replace(/\r/g, '').split('\n')
+    .map(l => '<p>' + (l.trim() ? esc(l).replace(/&quot;/g, '"') : '<br>') + '</p>').join('');
+  return paras + imgs.join('');
+}
 function openCell(ri, c) {
   editing = { ri, c };
   $('#cmTitle').textContent = `${LETTERS[c]}${state.rows[ri].n} · ${state.headers[c] || ''}`;
-  $('#cmText').value = state.rows[ri].v[c];
+  editing.shown = c === COL_DESC ? htmlToText(state.rows[ri].v[c]) : state.rows[ri].v[c];
+  $('#cmText').value = editing.shown;
   $('#cellModal').classList.remove('hidden');
 }
 function closeCell() { $('#cellModal').classList.add('hidden'); editing = null; }
 function saveCell() {
   if (!editing) return;
   const rec = [];
-  setCell(editing.ri, editing.c, $('#cmText').value, rec);
+  const val = $('#cmText').value;
+  if (val !== editing.shown) {
+    setCell(editing.ri, editing.c, editing.c === COL_DESC ? textToHtml(val, state.rows[editing.ri].v[editing.c]) : val, rec);
+  }
   pushUndo(rec);
   closeCell();
   if (state.bulk.open) recompute('keep'); else renderTable();
@@ -628,7 +662,7 @@ function bind() {
     state.bulk[key] = key === 'col' ? +bt.dataset.val : bt.dataset.val;
     recompute(true);
   });
-  seg('#segTarget', 'col'); seg('#segMode', 'mode');
+  seg('#segTarget', 'col'); seg('#segMode', 'mode'); seg('#segPos', 'pos');
   const rc = debounce(() => recompute(true), 250);
   $('#bkFind').addEventListener('input', rc);
   $('#bkRepl').addEventListener('input', () => renderBulk());

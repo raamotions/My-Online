@@ -98,6 +98,7 @@
       <div class="seg" id="segMode">
         <button type="button" data-val="replace" class="on">Ganti kata</button>
         <button type="button" data-val="delete">Hapus kata</button>
+        <button type="button" data-val="add">Tambah kata</button>
       </div>
     </div>
 
@@ -108,8 +109,16 @@
     </div>
 
     <div class="field" id="replField">
-      <label class="lbl" for="bkRepl">Diganti dengan</label>
+      <label class="lbl" for="bkRepl" id="bkReplLbl">Diganti dengan</label>
       <input id="bkRepl" class="input" type="text" placeholder="Kata baru (kosong = hapus kata)" autocomplete="off">
+    </div>
+
+    <div class="field hidden" id="posField">
+      <span class="lbl">Posisi kata yang ditambahkan</span>
+      <div class="seg" id="segPos">
+        <button type="button" data-val="before" class="on">Di depan kata</button>
+        <button type="button" data-val="after">Di belakang kata</button>
+      </div>
     </div>
 
     <details class="opts">
