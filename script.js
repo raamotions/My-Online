@@ -4,9 +4,10 @@
 
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
-const COLS = 9;                       // A:I
-const LETTERS = 'ABCDEFGHI'.split('');
-const COL_NAME = 4, COL_DESC = 6;     // E, G
+// kolom yang ditampilkan: 0 ID Produk, 1 Kategori, 2 Nama produk, 3 Deskripsi produk, 4 Varian (jumlah SKU)
+const COLS = 5;
+const COL_NAME = 2, COL_DESC = 3;     // hanya dua kolom ini yang bisa diedit
+const SHOW_KEYS = ['product_id', 'category', 'product_name', 'product_description'];
 const DATA_START = 6;                 // data produk mulai baris 6
 const TAG_RE = /<\/?[a-zA-Z!][^>]*>/g;
 const WORD = /[\p{L}\p{N}_]/u;
@@ -16,7 +17,7 @@ const NS_R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationship
 const state = {
   id: null, log: [], saveText: '', dirtyAt: 0, onlyBad: false,
   fileName: '', zip: null, sheetPath: '', sheetXml: '',
-  headers: [], rows: [], orig: [], undo: [],
+  headers: [], colLetters: [], skuTotal: 0, rows: [], orig: [], undo: [],
   filter: '', view: [], page: 1, pageSize: 50,
   bulk: { open: false, collapsed: false, col: COL_NAME, mode: 'replace',
           matches: [], idx: 0, counts: [], rowsCount: 0, kws: [], opts: {}, pos: 'before' },
@@ -76,12 +77,10 @@ function lengthenName(name, v) {
     if (cand.length <= NAME_MAX) s = cand;
   };
   const TARGET = 40;
-  const cat = (v[2] || '').replace(/\s*\(\d+\)\s*$/, '').trim();       // kategori tanpa kode
+  const cat = (v[1] || '').replace(/\s*\(\d+\)\s*$/, '').trim();       // kategori tanpa kode
   if (cat && s.length < TARGET) add(cat);
-  const brand = (v[3] || '').replace(/\s*\(\d+\)\s*$/, '').trim();
-  if (brand && !/tidak ada|no brand/i.test(brand) && s.length < TARGET) add(brand);
   if (s.length < TARGET) {
-    const words = htmlToText(v[6] || '').replace(/\s+/g, ' ').trim().split(' ').slice(0, 14);
+    const words = htmlToText(v[3] || '').replace(/\s+/g, ' ').trim().split(' ').slice(0, 14);
     for (const w of words) { if (s.length >= TARGET) break; add(w); }
   }
   return s;
@@ -121,6 +120,63 @@ function textOf(si) {
   return out;
 }
 
+const decodeXml = s => s.replace(/&(#x?[0-9a-fA-F]+|amp|lt|gt|quot|apos);/g, (m, e) => {
+  if (e[0] === '#') {
+    try { return String.fromCodePoint(e[1] === 'x' || e[1] === 'X' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10)); }
+    catch (x) { return m; }
+  }
+  return { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" }[e];
+});
+const letterOf = i => { let s = ''; i++; while (i > 0) { const m = (i - 1) % 26; s = String.fromCharCode(65 + m) + s; i = Math.floor((i - 1) / 26); } return s; };
+
+function readSst(xml) {
+  const out = [];
+  xml.replace(/<si(?:\s[^>]*)?(?:\/>|>([\s\S]*?)<\/si>)/g, (m, inner) => {
+    let t = '';
+    if (inner) {
+      inner.replace(/<rPh\b[\s\S]*?<\/rPh>/g, '').replace(/<t(?:\s[^>]*)?>([\s\S]*?)<\/t>/g, (mm, x) => { t += decodeXml(x); return ''; });
+    }
+    out.push(t); return '';
+  });
+  return out;
+}
+
+// baca sheet tanpa DOM (hemat memori untuk file besar)
+function readRows(xml, sst, onRow) {
+  const rowRe = /<row\b([^>]*?)(?:\/>|>([\s\S]*?)<\/row>)/g;
+  let m, auto = 0;
+  while ((m = rowRe.exec(xml))) {
+    const rm = /\br="(\d+)"/.exec(m[1]);
+    const rn = rm ? +rm[1] : ++auto;
+    if (!m[2]) { onRow(rn, null); continue; }
+    onRow(rn, m[2]);
+  }
+}
+function cellsOf(inner, sst, want) {
+  const out = new Map();
+  const cre = /<c\s([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g;
+  let m;
+  while ((m = cre.exec(inner))) {
+    const rm = /\br="([A-Z]+)\d+"/.exec(m[1]);
+    if (!rm) continue;
+    const ci = colIdx(rm[1]);
+    if (want && !want.has(ci)) continue;
+    if (!m[2]) continue;
+    const tm = /\bt="([^"]*)"/.exec(m[1]);
+    const t = tm ? tm[1] : '';
+    let val = '';
+    if (t === 'inlineStr') {
+      m[2].replace(/<t(?:\s[^>]*)?>([\s\S]*?)<\/t>/g, (mm, x) => { val += decodeXml(x); return ''; });
+    } else {
+      const v = /<v>([\s\S]*?)<\/v>/.exec(m[2]);
+      val = v ? decodeXml(v[1]) : '';
+      if (t === 's') val = sst[+val] ?? '';
+    }
+    out.set(ci, val);
+  }
+  return out;
+}
+
 async function parseWorkbook(buf) {
   const zip = await JSZip.loadAsync(buf);
   const wb = parseXml(await zip.file('xl/workbook.xml').async('string'));
@@ -132,48 +188,40 @@ async function parseWorkbook(buf) {
   const target = rel.getAttribute('Target');
   const sheetPath = target.startsWith('/') ? target.slice(1) : 'xl/' + target.replace(/^\.\//, '');
 
-  const sst = [];
   const ssFile = zip.file('xl/sharedStrings.xml');
-  if (ssFile) {
-    const ss = parseXml(await ssFile.async('string'));
-    for (const si of ss.getElementsByTagName('si')) sst.push(textOf(si));
-  }
-
+  const sst = ssFile ? readSst(await ssFile.async('string')) : [];
   const sheetXml = await zip.file(sheetPath).async('string');
-  const doc = parseXml(sheetXml);
-  const grid = new Map();
-  for (const row of doc.getElementsByTagName('row')) {
-    const rn = +row.getAttribute('r');
-    const arr = new Array(COLS).fill('');
-    for (const c of row.getElementsByTagName('c')) {
-      const m = /^([A-Z]+)(\d+)$/.exec(c.getAttribute('r'));
-      if (!m) continue;
-      const ci = colIdx(m[1]);
-      if (ci >= COLS) continue;
-      const t = c.getAttribute('t');
-      let val = '';
-      if (t === 'inlineStr') {
-        const is = c.getElementsByTagName('is')[0];
-        val = is ? textOf(is) : '';
-      } else {
-        const v = c.getElementsByTagName('v')[0];
-        val = v ? v.textContent : '';
-        if (t === 's') val = sst[+val] ?? '';
-      }
-      arr[ci] = val;
+
+  let keys = null, labels = null, want = null, pos = null;
+  const products = [], byId = new Map();
+  let skuTotal = 0;
+  readRows(sheetXml, sst, (rn, inner) => {
+    if (rn === 1 && inner) keys = cellsOf(inner, sst, null);
+    else if (rn === 3 && inner) labels = cellsOf(inner, sst, null);
+    if (rn < DATA_START || !inner) return;
+    if (!pos) {
+      if (!keys) throw new Error('Baris 1 (nama kolom) tidak ditemukan');
+      const byKey = {};
+      keys.forEach((k, ci) => { byKey[k] = ci; });
+      pos = SHOW_KEYS.map(k => byKey[k]);
+      if (pos[2] === undefined || pos[3] === undefined) throw new Error('Kolom product_name / product_description tidak ada');
+      want = new Set(pos.filter(x => x !== undefined));
     }
-    grid.set(rn, arr);
-  }
-  const labelRow = grid.get(3) || grid.get(1) || new Array(COLS).fill('');
-  const keyRow = grid.get(1) || new Array(COLS).fill('');
-  const headers = LETTERS.map((_, i) => labelRow[i] || keyRow[i] || '');
-  const rows = [];
-  const maxRow = Math.max(...grid.keys());
-  for (let r = DATA_START; r <= maxRow; r++) {
-    const arr = grid.get(r);
-    if (arr && arr.some(v => v !== '')) rows.push({ n: r, v: arr.slice() });
-  }
-  return { zip, sheetPath, sheetXml, headers, rows, template: (keyRow[0] || '') === 'product_id' };
+    const cells = cellsOf(inner, sst, want);
+    const v = pos.map(ci => (ci === undefined ? '' : (cells.get(ci) || '')));
+    if (!v[0] && !v[2] && !v[3]) return;
+    skuTotal++;
+    const key = v[0] ? v[0].trim() : 'r' + rn;
+    let p = byId.get(key);
+    if (!p) { p = { n: rn, v: [v[0], v[1], v[2], v[3], '1'], rowNums: [rn] }; byId.set(key, p); products.push(p); }
+    else { p.rowNums.push(rn); p.v[4] = String(p.rowNums.length); }
+  });
+  if (!keys) throw new Error('Baris 1 tidak ditemukan');
+  if (!pos) pos = SHOW_KEYS.map(k => { const e = [...keys].find(([, kk]) => kk === k); return e ? e[0] : undefined; });
+  const labelOf = (ci, fb) => (ci !== undefined && labels && labels.get(ci)) || fb;
+  const headers = [labelOf(pos[0], 'ID Produk'), labelOf(pos[1], 'Kategori'), labelOf(pos[2], 'Nama produk'), labelOf(pos[3], 'Deskripsi produk'), 'Varian (SKU)'];
+  const colLetters = pos.map(ci => (ci === undefined ? '' : letterOf(ci))).concat(['']);
+  return { zip, sheetPath, sheetXml, headers, colLetters, rows: products, skuTotal, template: keys.get(0) === 'product_id' };
 }
 
 /* ---------- penyimpanan otomatis (IndexedDB, cadangan: memori) ---------- */
@@ -238,33 +286,60 @@ async function saveNow() {
   renderTabs();
 }
 
+async function expandInputs(list) {
+  const out = [];
+  for (const f of list) {
+    if (/\.zip$/i.test(f.name)) {
+      try {
+        const z = await JSZip.loadAsync(await f.arrayBuffer());
+        const ents = Object.values(z.files).filter(e => !e.dir && /\.(xlsx|xlsm)$/i.test(e.name) &&
+          !/(^|\/)(__MACOSX\/|~\$|\.)/.test(e.name));
+        if (!ents.length) toast(`ZIP "${f.name}" tidak berisi file .xlsx`);
+        for (const e of ents) out.push({ name: e.name.split('/').pop(), get: () => e.async('arraybuffer') });
+      } catch (err) { console.error(err); toast(`Gagal membuka ZIP "${f.name}".`); }
+    } else if (/\.(xlsx|xlsm)$/i.test(f.name)) {
+      out.push({ name: f.name, get: () => f.arrayBuffer() });
+    } else toast(`"${f.name}" dilewati: harus .xlsx atau .zip`);
+  }
+  out.sort((x, y) => x.name.localeCompare(y.name, undefined, { numeric: true }));
+  return out;
+}
+
+let adding = false;
 async function addFiles(list) {
-  const files = [...list].filter(f => {
-    if (/\.(xlsx|xlsm)$/i.test(f.name)) return true;
-    toast(`"${f.name}" dilewati: harus berformat .xlsx`); return false;
-  });
-  let last = null, ok = 0;
-  for (const f of files) {
-    try {
-      const buf = await f.arrayBuffer();
-      const p = await parseWorkbook(buf);
-      const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-      const now = Date.now();
-      const meta = { id, name: f.name, size: f.size, rowsCount: p.rows.length, createdAt: now, updatedAt: now,
-                     changed: 0, edits: {}, undo: [], log: [{ t: now, text: 'File diunggah' }], page: 1 };
-      if (!p.template) meta.log.push({ t: now, text: 'Format berbeda dari template, tetap ditampilkan' });
-      await st('put', 'blobs', buf, id);
-      await st('put', 'files', meta);
-      metas.push(meta); last = id; ok++;
-    } catch (err) {
-      console.error(err);
-      toast(`Gagal membaca "${f.name}". Pastikan file .xlsx yang valid.`);
+  if (adding) { toast('Masih memproses file sebelumnya…'); return; }
+  adding = true;
+  try {
+    const items = await expandInputs([...list]);
+    let first = null, ok = 0, fail = 0;
+    const base = Date.now();
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (items.length > 1) toast(`Memproses ${i + 1} / ${items.length}: ${it.name}`);
+      await new Promise(r => setTimeout(r, 20));
+      try {
+        const buf = await it.get();
+        const p = await parseWorkbook(buf);
+        const id = base.toString(36) + i + Math.random().toString(36).slice(2, 6);
+        const now = base + i;
+        const meta = { id, ver: 2, name: it.name, size: buf.byteLength, rowsCount: p.rows.length, createdAt: now, updatedAt: now,
+                       changed: 0, edits: {}, undo: [], log: [{ t: now, text: 'File diunggah' }], page: 1 };
+        if (!p.template) meta.log.push({ t: now, text: 'Format berbeda dari template, tetap ditampilkan' });
+        await st('put', 'blobs', buf, id);
+        await st('put', 'files', meta);
+        metas.push(meta); ok++;
+        if (!first) first = id;
+        if (i === 0) await activate(first, true);       // tampilkan file pertama segera
+        else renderTabs();
+      } catch (err) {
+        console.error(err); fail++;
+        toast(`Gagal membaca "${it.name}": ${err.message || 'bukan file template yang valid'}`);
+        await new Promise(r => setTimeout(r, 900));
+      }
     }
-  }
-  if (last) {
-    await activate(last, true);
-    if (ok > 1) toast(`${ok} file ditambahkan. Pindah file lewat tab di atas tabel.`);
-  }
+    if (ok && !state.id) await activate(first, true);
+    if (ok > 1 || fail) toast(`${ok} file ditambahkan` + (fail ? `, ${fail} gagal` : '') + '. Pindah file lewat tab di atas tabel.');
+  } finally { adding = false; }
 }
 
 async function activate(id, scroll) {
@@ -275,18 +350,28 @@ async function activate(id, scroll) {
   if (!buf) { toast('Data file tidak ditemukan.'); return; }
   let p;
   try { p = await parseWorkbook(buf); } catch (e) { console.error(e); toast('Gagal membuka file.'); return; }
+  if (!meta.ver) {            // data lama (format A:I) -> format baru
+    const e2 = {};
+    for (const [k, val] of Object.entries(meta.edits || {})) {
+      const [ri, c] = k.split(':');
+      if (c === '4') e2[ri + ':' + COL_NAME] = val; else if (c === '6') e2[ri + ':' + COL_DESC] = val;
+    }
+    meta.edits = e2; meta.undo = []; meta.ver = 2;
+  }
   const orig = p.rows.map(r => r.v.slice());
   for (const [k, val] of Object.entries(meta.edits || {})) {
     const [ri, c] = k.split(':').map(Number);
     if (p.rows[ri]) p.rows[ri].v[c] = val;
   }
   Object.assign(state, {
-    onlyBad: false, id, fileName: meta.name, zip: p.zip, sheetPath: p.sheetPath, sheetXml: p.sheetXml, headers: p.headers,
+    onlyBad: false, id, fileName: meta.name, zip: p.zip, sheetPath: p.sheetPath, sheetXml: p.sheetXml, headers: p.headers, colLetters: p.colLetters, skuTotal: p.skuTotal,
     rows: p.rows, orig, undo: meta.undo || [], log: meta.log || [], filter: '', page: meta.page || 1,
     saveText: meta.changed ? '✓ Tersimpan otomatis' : '',
   });
   try { localStorage.setItem('mo_active', id); } catch (e) {}
   $('#search').value = '';
+  $('#lblName').textContent = `(${p.colLetters[COL_NAME]})`;
+  $('#lblDesc').textContent = `(${p.colLetters[COL_DESC]})`;
   $('#fiName').textContent = meta.name;
   $('#uploadCard').classList.add('loaded');
   $('#fileInfo').classList.remove('hidden');
@@ -379,15 +464,33 @@ async function init() {
 const xmlEsc = s => s.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '')
   .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
+function buildCellXml(attrs, text) {      // attrs = ' r="C6" s="3" t="s"'
+  attrs = attrs.replace(/\st="[^"]*"/, '');
+  return text === ''
+    ? '<c' + attrs + '/>'
+    : '<c' + attrs + ' t="inlineStr"><is><t xml:space="preserve">' + xmlEsc(text) + '</t></is></c>';
+}
+
+// ubah banyak sel sekaligus dalam satu putaran (cepat untuk file besar)
+function applyEditsXml(xml, edits) {
+  if (!edits.size) return xml;
+  const letters = [...new Set([...edits.keys()].map(r => /^[A-Z]+/.exec(r)[0]))];
+  const re = new RegExp('<c r="(' + letters.join('|') + ')(\\d+)"([^>]*?)(?:/>|>[\\s\\S]*?</c>)', 'g');
+  const hit = new Set();
+  xml = xml.replace(re, (m, col, row, attrs) => {
+    const ref = col + row;
+    if (!edits.has(ref)) return m;
+    hit.add(ref);
+    return buildCellXml(' r="' + ref + '"' + attrs, edits.get(ref));
+  });
+  for (const [ref, t] of edits) if (!hit.has(ref)) xml = setCellXml(xml, ref, t);
+  return xml;
+}
+
 function setCellXml(xml, ref, text) {
   const key = '<c r="' + ref + '"';
   const i = xml.indexOf(key);
-  const build = attrs => {
-    attrs = attrs.replace(/\st="[^"]*"/, '');
-    return text === ''
-      ? '<c' + attrs + '/>'
-      : '<c' + attrs + ' t="inlineStr"><is><t xml:space="preserve">' + xmlEsc(text) + '</t></is></c>';
-  };
+  const build = attrs => buildCellXml(attrs, text);
   if (i >= 0) {
     const tagEnd = xml.indexOf('>', i);
     const self = xml[tagEnd - 1] === '/';
@@ -416,17 +519,26 @@ function setCellXml(xml, ref, text) {
 
 async function downloadXlsx() {
   if (!state.zip) return;
-  let xml = state.sheetXml, n = 0;
-  state.rows.forEach((row, ri) => row.v.forEach((val, c) => {
-    if (val !== state.orig[ri][c]) { xml = setCellXml(xml, LETTERS[c] + row.n, val); n++; }
-  }));
-  state.zip.file(state.sheetPath, xml);
+  const edits = new Map();
+  let n = 0;
+  state.rows.forEach((row, ri) => {
+    for (const c of [COL_NAME, COL_DESC]) {
+      if (row.v[c] === state.orig[ri][c]) continue;
+      n++;
+      for (const rn of row.rowNums) edits.set(state.colLetters[c] + rn, row.v[c]);
+    }
+  });
+  toast('Menyiapkan file…');
+  await new Promise(r => setTimeout(r, 30));
+  state.zip.file(state.sheetPath, applyEditsXml(state.sheetXml, edits));
   const blob = await state.zip.generateAsync({
     type: 'blob', compression: 'DEFLATE',
     mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   });
   const d = new Date(), p2 = x => String(x).padStart(2, '0');
-  const name = `Produk-Tiktok-MyOnline-${p2(d.getDate())}${p2(d.getMonth() + 1)}${p2(d.getFullYear() % 100)}.xlsx`;
+  const order = metas.slice().sort((a, b) => a.createdAt - b.createdAt).findIndex(m => m.id === state.id) + 1;
+  const name = `Produk-Tiktok-MyOnline-${p2(d.getDate())}${p2(d.getMonth() + 1)}${p2(d.getFullYear() % 100)}` +
+               (metas.length > 1 ? `-${order}` : '') + '.xlsx';
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob); a.download = name;
   document.body.appendChild(a); a.click(); a.remove();
@@ -527,7 +639,7 @@ function renderTable() {
 
   let h = '<thead><tr><th class="rn">#</th>';
   state.headers.forEach((t, i) => {
-    h += `<th class="c-${LETTERS[i]}"><small>${LETTERS[i]}</small>${esc(t)}</th>`;
+    h += `<th class="c-${i}">${state.colLetters[i] ? `<small>${state.colLetters[i]}</small>` : ''}${esc(t)}</th>`;
   });
   h += '</tr></thead><tbody>';
   if (!slice.length) h += `<tr class="emptyrow"><td colspan="${COLS + 1}">Tidak ada baris yang cocok.</td></tr>`;
@@ -543,8 +655,9 @@ function renderTable() {
       if (ms) inner = segmentsHtml(raw, ms, cur, c === COL_DESC && !showRaw);
       else if (c === COL_DESC) inner = esc(raw.replace(TAG_RE, ' ').replace(/\s{2,}/g, ' ').trim());
       else inner = esc(raw);
-      const cls = ['cell', 'c-' + LETTERS[c]];
-      if (c !== COL_NAME && c !== COL_DESC) cls.push('nowrap');
+      const editable = c === COL_NAME || c === COL_DESC;
+      const cls = ['c-' + c];
+      if (editable) cls.push('cell'); else cls.push('nowrap', 'ro');
       if (changed) cls.push('changed');
       const isBad = c === COL_NAME && nameBad(raw);
       if (isBad) cls.push('bad');
@@ -569,7 +682,7 @@ function renderTable() {
     (bad ? `<button type="button" class="warnchip fix" id="btnFixAll">✨ Sesuaikan semua</button>` : '') +
     (bad ? `<button type="button" class="warnchip" id="btnBad">⚠ ${fmt(bad)} nama tidak valid (maks ${NAME_MAX}, min ${NAME_MIN} karakter) · ${state.onlyBad ? 'tampilkan semua' : 'lihat'}</button>` : '') +
     `<span id="saveStat" class="save">${esc(state.saveText || '')}</span>`;
-  $('#fiMeta').textContent = `${fmt(state.rows.length)} produk · kolom A–I`;
+  $('#fiMeta').textContent = `${fmt(state.rows.length)} produk · ${fmt(state.skuTotal)} baris SKU`;
 }
 
 function renderPager(total, pages, from, n) {
@@ -897,7 +1010,7 @@ function fixAll() {
 
 function openCell(ri, c) {
   editing = { ri, c };
-  $('#cmTitle').textContent = `${LETTERS[c]}${state.rows[ri].n} · ${state.headers[c] || ''}`;
+  $('#cmTitle').textContent = `${state.headers[c] || ''} · baris ${state.rows[ri].n}`;
   editing.shown = c === COL_DESC ? htmlToText(state.rows[ri].v[c]) : state.rows[ri].v[c];
   $('#cmText').value = editing.shown;
   updCount();
@@ -917,7 +1030,7 @@ function saveCell() {
   const rec = [];
   const val = $('#cmText').value;
   if (val !== editing.shown) {
-    logAdd(`Edit manual ${LETTERS[editing.c]}${state.rows[editing.ri].n}`);
+    logAdd(`Edit manual ${editing.c === COL_NAME ? 'nama' : 'deskripsi'} baris ${state.rows[editing.ri].n}`);
     setCell(editing.ri, editing.c, editing.c === COL_DESC ? textToHtml(val, state.rows[editing.ri].v[editing.c]) : val, rec);
   }
   pushUndo(rec);

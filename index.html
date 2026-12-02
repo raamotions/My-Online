@@ -33,10 +33,10 @@
   <!-- 1. UPLOAD -->
   <section class="card" id="uploadCard">
     <label class="drop" id="drop" for="fileInput">
-      <input id="fileInput" type="file" multiple accept=".xlsx,.xlsm,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet">
+      <input id="fileInput" type="file" multiple accept=".xlsx,.xlsm,.zip,application/zip,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet">
       <span class="drop-icon" aria-hidden="true">⬆</span>
-      <span class="drop-title">Upload file Excel (.xlsx)</span>
-      <span class="drop-sub">Boleh pilih banyak file sekaligus · tersimpan otomatis</span>
+      <span class="drop-title">Upload file Excel (.xlsx) atau ZIP</span>
+      <span class="drop-sub">Pilih banyak file sekaligus (atau 1 file ZIP) · tersimpan otomatis</span>
     </label>
     <div class="fileinfo hidden" id="fileInfo">
       <div class="fi-text">
@@ -92,8 +92,8 @@
     <div class="field">
       <span class="lbl">Kolom yang diubah</span>
       <div class="seg" id="segTarget">
-        <button type="button" data-val="4" class="on">Nama Produk <small>(E)</small></button>
-        <button type="button" data-val="6">Deskripsi <small>(G)</small></button>
+        <button type="button" data-val="2" class="on">Nama Produk <small id="lblName">(C)</small></button>
+        <button type="button" data-val="3">Deskripsi <small id="lblDesc">(G)</small></button>
       </div>
     </div>
 

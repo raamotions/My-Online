@@ -131,9 +131,7 @@ td .clip{display:-webkit-box;-webkit-line-clamp:3;line-clamp:3;-webkit-box-orien
 td.nowrap .clip{-webkit-line-clamp:1;line-clamp:1;max-height:1.5em;word-break:break-all}
 td.open .clip{-webkit-line-clamp:unset;line-clamp:none;max-height:none;display:block}
 td.changed{box-shadow:inset 3px 0 0 var(--red)}
-.c-A{min-width:170px}.c-B{min-width:170px}.c-C{min-width:190px}.c-D{min-width:110px}
-.c-E{min-width:340px;width:340px}.c-F{min-width:100px}.c-G{min-width:440px;width:440px}
-.c-H{min-width:230px}.c-I{min-width:230px}
+.c-0{min-width:170px}.c-1{min-width:200px}.c-2{min-width:340px;width:340px}.c-3{min-width:460px;width:460px}.c-4{min-width:90px;text-align:center}
 tr.curRow td.rn{color:var(--cyan);font-weight:800;box-shadow:inset -3px 0 0 var(--cyan)}
 mark{background:var(--mark);color:#fff;border-radius:3px;padding:0 1px;box-shadow:0 0 0 1px rgba(37,244,238,.5)}
 mark.cur{background:var(--red);color:#fff;box-shadow:0 0 0 2px var(--red)}
@@ -302,3 +300,5 @@ td.bad{background:rgba(254,44,85,.14)!important;outline:2px solid var(--red);out
 .warnchip.fix{border-color:var(--cyan);background:rgba(37,244,238,.14);color:var(--cyan)}
 .cm-row{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:6px}
 .cm-row .hint{margin:0}
+
+td.ro{color:#b9b9c1;cursor:default}
