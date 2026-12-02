@@ -5,9 +5,17 @@
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 // kolom yang ditampilkan: 0 ID Produk, 1 Kategori, 2 Nama produk, 3 Deskripsi produk, 4 Varian (jumlah SKU)
-const COLS = 5;
-const COL_NAME = 2, COL_DESC = 3;     // hanya dua kolom ini yang bisa diedit
-const SHOW_KEYS = ['product_id', 'category', 'product_name', 'product_description'];
+const COLS = 7;
+const COL_NAME = 2, COL_DESC = 3, COL_WARR = 4, COL_IMP = 5, COL_VAR = 6;
+const ORDER = [0, 1, COL_NAME, COL_WARR, COL_IMP, COL_DESC, COL_VAR];   // urutan tampilan di tabel
+const EDIT_COLS = [COL_NAME, COL_DESC, COL_WARR, COL_IMP];      // kolom yang ikut ditulis ke Excel
+const SHOW_KEYS = ['product_id', 'category', 'product_name', 'product_description',
+                   '/100107', '/102254'];                       // dua terakhir: cocokkan akhiran 'product_property/…'
+const FIXED_OPTS = {
+  [COL_WARR]: ['Tanpa Garansi', 'Garansi Produsen', 'Garansi Internasional', 'Garansi Pabrikan', 'Indonesia'],
+  [COL_IMP]: ['Tidak', 'Ya'],
+};
+const DEFAULTS = { [COL_WARR]: 'Tanpa Garansi', [COL_IMP]: 'Tidak' };
 const DATA_START = 6;                 // data produk mulai baris 6
 const TAG_RE = /<\/?[a-zA-Z!][^>]*>/g;
 const WORD = /[\p{L}\p{N}_]/u;
@@ -17,7 +25,7 @@ const NS_R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationship
 const state = {
   id: null, log: [], saveText: '', dirtyAt: 0, onlyBad: false,
   fileName: '', zip: null, sheetPath: '', sheetXml: '',
-  headers: [], colLetters: [], skuTotal: 0, rows: [], orig: [], undo: [],
+  headers: [], colLetters: [], has: {}, attr: {}, skuTotal: 0, rows: [], orig: [], undo: [],
   filter: '', view: [], page: 1, pageSize: 50,
   bulk: { open: false, collapsed: false, col: COL_NAME, mode: 'replace',
           matches: [], idx: 0, counts: [], rowsCount: 0, kws: [], opts: {}, pos: 'before' },
@@ -177,6 +185,45 @@ function cellsOf(inner, sst, want) {
   return out;
 }
 
+function dvInfo(sheetXml, letter) {
+  if (!letter) return null;
+  const re = new RegExp('<dataValidation\\b[^>]*\\bsqref="' + letter + '\\d+[^"]*"[^>]*>\\s*<formula1>([^<]*)</formula1>');
+  const m = re.exec(sheetXml);
+  if (!m) return null;
+  const mm = /HiddenAttr!\$([A-Z]+)\$1,MATCH\([^,]*,HiddenAttr!\$([A-Z]+)\$1:/.exec(decodeXml(m[1]));
+  return mm ? { opt: mm[1], cat: mm[2] } : null;
+}
+function sortOpts(c, list) {
+  const ref = FIXED_OPTS[c];
+  const rank = o => { const i = ref.indexOf(o); return i < 0 ? 99 : i; };
+  return [...new Set(list)].sort((a, b) => rank(a) - rank(b));
+}
+// pilihan dropdown untuk produk dengan kategori tertentu (null = atribut tidak berlaku)
+function optionsFor(c, category, ctx) {
+  const src = ctx || state;
+  if (!src.has || !src.has[c]) return null;
+  if (src.attr && src.attr[c]) return src.attr[c].get(category) || null;
+  return FIXED_OPTS[c];
+}
+const defaultFor = opts => opts && (opts.includes(DEFAULTS_BY_OPTS(opts)) ? DEFAULTS_BY_OPTS(opts) : opts[0]);
+function DEFAULTS_BY_OPTS(opts) { return opts.includes('Tanpa Garansi') ? 'Tanpa Garansi' : opts.includes('Tidak') ? 'Tidak' : opts[0]; }
+
+// isi nilai bawaan (Tanpa Garansi / Tidak) untuk sel yang masih kosong; dicatat sebagai perubahan
+function applyDefaults(meta, p) {
+  if (meta.defaultsApplied) return false;
+  meta.edits = meta.edits || {};
+  p.rows.forEach((row, ri) => {
+    for (const c of [COL_WARR, COL_IMP]) {
+      const opts = optionsFor(c, row.v[1], p);
+      const k = ri + ':' + c;
+      if (opts && row.v[c] === '' && !(k in meta.edits)) meta.edits[k] = defaultFor(opts);
+    }
+  });
+  meta.defaultsApplied = true;
+  meta.changed = Object.keys(meta.edits).length;
+  return true;
+}
+
 async function parseWorkbook(buf) {
   const zip = await JSZip.loadAsync(buf);
   const wb = parseXml(await zip.file('xl/workbook.xml').async('string'));
@@ -203,7 +250,11 @@ async function parseWorkbook(buf) {
       if (!keys) throw new Error('Baris 1 (nama kolom) tidak ditemukan');
       const byKey = {};
       keys.forEach((k, ci) => { byKey[k] = ci; });
-      pos = SHOW_KEYS.map(k => byKey[k]);
+      pos = SHOW_KEYS.map(k => {
+        if (k[0] !== '/') return byKey[k];
+        const e = [...keys].find(([, kk]) => kk && kk.endsWith(k));
+        return e ? e[0] : undefined;
+      });
       if (pos[2] === undefined || pos[3] === undefined) throw new Error('Kolom product_name / product_description tidak ada');
       want = new Set(pos.filter(x => x !== undefined));
     }
@@ -213,15 +264,49 @@ async function parseWorkbook(buf) {
     skuTotal++;
     const key = v[0] ? v[0].trim() : 'r' + rn;
     let p = byId.get(key);
-    if (!p) { p = { n: rn, v: [v[0], v[1], v[2], v[3], '1'], rowNums: [rn] }; byId.set(key, p); products.push(p); }
-    else { p.rowNums.push(rn); p.v[4] = String(p.rowNums.length); }
+    if (!p) { p = { n: rn, v: [v[0], v[1], v[2], v[3], v[4], v[5], '1'], rowNums: [rn] }; byId.set(key, p); products.push(p); }
+    else { p.rowNums.push(rn); p.v[COL_VAR] = String(p.rowNums.length); }
   });
   if (!keys) throw new Error('Baris 1 tidak ditemukan');
-  if (!pos) pos = SHOW_KEYS.map(k => { const e = [...keys].find(([, kk]) => kk === k); return e ? e[0] : undefined; });
+  if (!pos) pos = SHOW_KEYS.map(k => { const e = [...keys].find(([, kk]) => kk && (k[0] === '/' ? kk.endsWith(k) : kk === k)); return e ? e[0] : undefined; });
   const labelOf = (ci, fb) => (ci !== undefined && labels && labels.get(ci)) || fb;
-  const headers = [labelOf(pos[0], 'ID Produk'), labelOf(pos[1], 'Kategori'), labelOf(pos[2], 'Nama produk'), labelOf(pos[3], 'Deskripsi produk'), 'Varian (SKU)'];
+  const headers = [labelOf(pos[0], 'ID Produk'), labelOf(pos[1], 'Kategori'), labelOf(pos[2], 'Nama produk'), labelOf(pos[3], 'Deskripsi produk'),
+                   labelOf(pos[4], 'Jenis Garansi'), labelOf(pos[5], 'Imported goods'), 'Varian (SKU)'];
   const colLetters = pos.map(ci => (ci === undefined ? '' : letterOf(ci))).concat(['']);
-  return { zip, sheetPath, sheetXml, headers, colLetters, rows: products, skuTotal, template: keys.get(0) === 'product_id' };
+  const has = { [COL_WARR]: pos[4] !== undefined, [COL_IMP]: pos[5] !== undefined };
+
+  // pilihan dropdown per kategori, dibaca dari sheet HiddenAttr milik template itu sendiri
+  const attr = { [COL_WARR]: null, [COL_IMP]: null };
+  try {
+    const haEl = sheets.find(x => x.getAttribute('name') === 'HiddenAttr');
+    const needed = [COL_WARR, COL_IMP].filter(c => has[c]).map(c => ({ c, dv: dvInfo(sheetXml, colLetters[c]) })).filter(x => x.dv);
+    if (haEl && needed.length) {
+      const hrid = haEl.getAttributeNS(NS_R, 'id') || haEl.getAttribute('r:id');
+      const hrel = [...rels.getElementsByTagName('Relationship')].find(r => r.getAttribute('Id') === hrid);
+      const ht = hrel.getAttribute('Target');
+      const hxml = await zip.file(ht.startsWith('/') ? ht.slice(1) : 'xl/' + ht.replace(/^\.\//, '')).async('string');
+      const wantCols = new Set();
+      needed.forEach(x => { wantCols.add(colIdx(x.dv.cat)); wantCols.add(colIdx(x.dv.opt)); });
+      const maps = new Map(needed.map(x => [x.c, new Map()]));
+      readRows(hxml, sst, (rn, inner) => {
+        if (!inner) return;
+        const cells = cellsOf(inner, sst, wantCols);
+        for (const x of needed) {
+          const cat = cells.get(colIdx(x.dv.cat)), opt = cells.get(colIdx(x.dv.opt));
+          if (!cat || !opt) continue;
+          const m = maps.get(x.c);
+          if (!m.has(cat)) m.set(cat, []);
+          m.get(cat).push(opt);
+        }
+      });
+      for (const x of needed) {
+        const m = maps.get(x.c);
+        for (const [k, list] of m) m.set(k, sortOpts(x.c, list));
+        attr[x.c] = m;
+      }
+    }
+  } catch (e) { console.warn('HiddenAttr gagal dibaca, pakai daftar standar', e); }
+  return { zip, sheetPath, sheetXml, headers, colLetters, has, attr, rows: products, skuTotal, template: keys.get(0) === 'product_id' };
 }
 
 /* ---------- penyimpanan otomatis (IndexedDB, cadangan: memori) ---------- */
@@ -325,6 +410,7 @@ async function addFiles(list) {
         const meta = { id, ver: 2, name: it.name, size: buf.byteLength, rowsCount: p.rows.length, createdAt: now, updatedAt: now,
                        changed: 0, edits: {}, undo: [], log: [{ t: now, text: 'File diunggah' }], page: 1 };
         if (!p.template) meta.log.push({ t: now, text: 'Format berbeda dari template, tetap ditampilkan' });
+        if (applyDefaults(meta, p) && meta.changed) meta.log.push({ t: now, text: `Nilai bawaan Jenis Garansi / Imported goods diisi (${fmt(meta.changed)} sel)` });
         await st('put', 'blobs', buf, id);
         await st('put', 'files', meta);
         metas.push(meta); ok++;
@@ -351,13 +437,14 @@ async function activate(id, scroll) {
   let p;
   try { p = await parseWorkbook(buf); } catch (e) { console.error(e); toast('Gagal membuka file.'); return; }
   migrateMeta(meta);
+  const filled = applyDefaults(meta, p);
   const orig = p.rows.map(r => r.v.slice());
   for (const [k, val] of Object.entries(meta.edits || {})) {
     const [ri, c] = k.split(':').map(Number);
     if (p.rows[ri]) p.rows[ri].v[c] = val;
   }
   Object.assign(state, {
-    onlyBad: false, id, fileName: meta.name, zip: p.zip, sheetPath: p.sheetPath, sheetXml: p.sheetXml, headers: p.headers, colLetters: p.colLetters, skuTotal: p.skuTotal,
+    onlyBad: false, id, fileName: meta.name, zip: p.zip, sheetPath: p.sheetPath, sheetXml: p.sheetXml, headers: p.headers, colLetters: p.colLetters, has: p.has, attr: p.attr, skuTotal: p.skuTotal,
     rows: p.rows, orig, undo: meta.undo || [], log: meta.log || [], filter: '', page: meta.page || 1,
     saveText: meta.changed ? '✓ Tersimpan otomatis' : '',
   });
@@ -372,6 +459,7 @@ async function activate(id, scroll) {
   applyFilter(true);
   if (state.bulk.open) recompute(true);
   updateUndo(); renderTabs();
+  if (filled) { logAdd('Nilai bawaan Jenis Garansi / Imported goods diisi'); scheduleSave(); }
   if (scroll) $('#workArea').scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
@@ -533,6 +621,7 @@ async function ctxFor(id) {
   migrateMeta(meta);
   const buf = await st('get', 'blobs', id);
   const p = await parseWorkbook(buf);
+  if (applyDefaults(meta, p)) await st('put', 'files', meta);
   const orig = p.rows.map(r => r.v.slice());
   for (const [k, val] of Object.entries(meta.edits || {})) {
     const [ri, c] = k.split(':').map(Number);
@@ -547,7 +636,7 @@ async function buildXlsx(id) {
   let n = 0, bad = 0;
   c.rows.forEach((row, ri) => {
     if (nameBad(row.v[COL_NAME])) bad++;
-    for (const col of [COL_NAME, COL_DESC]) {
+    for (const col of EDIT_COLS) {
       if (row.v[col] === c.orig[ri][col]) continue;
       n++;
       for (const rn of row.rowNums) edits.set(c.colLetters[col] + rn, row.v[col]);
@@ -701,6 +790,24 @@ function segmentsHtml(text, ms, cur, stripTags) {
   return html;
 }
 
+function allSelect(c) {
+  if (!state.has[c]) return '';
+  const set = new Set();
+  state.rows.forEach(r => (optionsFor(c, r.v[1]) || []).forEach(o => set.add(o)));
+  if (!set.size) return '';
+  return `<select class="allsel" data-c="${c}" aria-label="Atur semua"><option value="">Atur semua…</option>` +
+         sortOpts(c, [...set]).map(o => `<option value="${esc(o)}">${esc(o)}</option>`).join('') + '</select>';
+}
+function ddCell(row, c, changed) {
+  const opts = optionsFor(c, row.v[1]);
+  const cls = `c-${c} dd-td${changed ? ' changed' : ''}`;
+  if (!opts) return `<td class="${cls}"><span class="na" title="Atribut ini tidak berlaku untuk kategori ini">—</span></td>`;
+  const cur = row.v[c];
+  const list = cur === '' || opts.includes(cur) ? opts : [...opts, cur];
+  return `<td class="${cls}"><select class="dd" data-c="${c}">` + (cur === '' ? '<option value="" selected>— pilih —</option>' : '') +
+         list.map(o => `<option value="${esc(o)}"${o === cur ? ' selected' : ''}>${esc(o)}</option>`).join('') + '</select></td>';
+}
+
 function badCount() { let n = 0; for (const r of state.rows) if (nameBad(r.v[COL_NAME])) n++; return n; }
 
 function renderTable() {
@@ -718,8 +825,11 @@ function renderTable() {
   const slice = state.view.slice(from, from + state.pageSize);
 
   let h = '<thead><tr><th class="rn">#</th>';
-  state.headers.forEach((t, i) => {
-    h += `<th class="c-${i}">${state.colLetters[i] ? `<small>${state.colLetters[i]}</small>` : ''}${esc(t)}</th>`;
+  ORDER.forEach(i => {
+    const t = state.headers[i];
+    let extra = '';
+    if (i === COL_WARR || i === COL_IMP) extra = allSelect(i);
+    h += `<th class="c-${i}">${state.colLetters[i] ? `<small>${state.colLetters[i]}</small>` : ''}${esc(t)}${extra}</th>`;
   });
   h += '</tr></thead><tbody>';
   if (!slice.length) h += `<tr class="emptyrow"><td colspan="${COLS + 1}">Tidak ada baris yang cocok.</td></tr>`;
@@ -727,9 +837,10 @@ function renderTable() {
     const row = state.rows[ri];
     const isCur = cur && cur.ri === ri;
     h += `<tr data-ri="${ri}"${isCur ? ' class="curRow"' : ''}><td class="rn">${row.n}</td>`;
-    for (let c = 0; c < COLS; c++) {
+    for (const c of ORDER) {
       const raw = row.v[c];
       const changed = raw !== state.orig[ri][c];
+      if (c === COL_WARR || c === COL_IMP) { h += ddCell(row, c, changed); continue; }
       let inner;
       const ms = (b.open && c === b.col && byRow.get(ri)) || null;
       if (ms) inner = segmentsHtml(raw, ms, cur, c === COL_DESC && !showRaw);
@@ -1192,6 +1303,23 @@ function bind() {
     if (nw === t) { toast('Tidak ada saran untuk nama ini.'); return; }
     $('#cmText').value = nw; updCount();
   };
+  $('#table').addEventListener('change', e => {
+    const t = e.target;
+    if (t.classList.contains('dd')) {
+      const ri = +t.closest('tr').dataset.ri, c = +t.dataset.c, rec = [];
+      setCell(ri, c, t.value, rec);
+      logAdd(`${state.headers[c]} baris ${state.rows[ri].n}: ${t.value}`);
+      pushUndo(rec); afterEdit();
+    } else if (t.classList.contains('allsel')) {
+      const c = +t.dataset.c, v = t.value;
+      if (!v) return;
+      const rec = []; let n = 0;
+      state.rows.forEach((row, ri) => { const o = optionsFor(c, row.v[1]); if (o && o.includes(v) && row.v[c] !== v) { setCell(ri, c, v, rec); n++; } });
+      if (n) { logAdd(`Atur semua ${state.headers[c]}: ${v} (${fmt(n)} produk)`); pushUndo(rec); toast(`${state.headers[c]} → "${v}" untuk ${fmt(n)} produk.`, 'Undo', undo); }
+      else toast('Semua produk sudah memakai nilai itu.');
+      afterEdit();
+    }
+  });
   $('#statLine').addEventListener('click', e => {
     if (e.target.closest('#btnFixAll')) return fixAll();
     if (!e.target.closest('#btnBad')) return;
