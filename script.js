@@ -5,17 +5,13 @@
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 // kolom yang ditampilkan: 0 ID Produk, 1 Kategori, 2 Nama produk, 3 Deskripsi produk, 4 Varian (jumlah SKU)
-const COLS = 7;
-const COL_NAME = 2, COL_DESC = 3, COL_WARR = 4, COL_IMP = 5, COL_VAR = 6;
-const ORDER = [0, 1, COL_NAME, COL_WARR, COL_IMP, COL_DESC, COL_VAR];   // urutan tampilan di tabel
-const EDIT_COLS = [COL_NAME, COL_DESC, COL_WARR, COL_IMP];      // kolom yang ikut ditulis ke Excel
-const SHOW_KEYS = ['product_id', 'category', 'product_name', 'product_description',
-                   '/100107', '/102254'];                       // dua terakhir: cocokkan akhiran 'product_property/…'
-const FIXED_OPTS = {
-  [COL_WARR]: ['Tanpa Garansi', 'Garansi Produsen', 'Garansi Internasional', 'Garansi Pabrikan', 'Indonesia'],
-  [COL_IMP]: ['Tidak', 'Ya'],
-};
-const DEFAULTS = { [COL_WARR]: 'Tanpa Garansi', [COL_IMP]: 'Tidak' };
+// kolom tetap: 0 ID, 1 Kategori, 2 Nama, 3 Deskripsi, 4 Varian (SKU); kolom atribut produk mulai dari indeks 5
+const COL_NAME = 2, COL_DESC = 3, COL_VAR = 4, ATTR0 = 5;
+const SHOW_KEYS = ['product_id', 'category', 'product_name', 'product_description'];
+const FORCE_ATTR = ['100107', '102254'];                       // Jenis Garansi & Imported goods: selalu ditampilkan
+const DEFAULTS = { '100107': 'Tanpa Garansi', '102254': 'Tidak' };
+const PRIORITY_OPTS = ['Tanpa Garansi', 'Garansi Produsen', 'Garansi Internasional', 'Garansi Pabrikan', 'Indonesia'];
+const displayOrder = () => [0, 1, COL_NAME, ...state.attrs.map((_, k) => ATTR0 + k), COL_DESC, COL_VAR];
 const DATA_START = 6;                 // data produk mulai baris 6
 const TAG_RE = /<\/?[a-zA-Z!][^>]*>/g;
 const WORD = /[\p{L}\p{N}_]/u;
@@ -25,7 +21,7 @@ const NS_R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationship
 const state = {
   id: null, log: [], saveText: '', dirtyAt: 0, onlyBad: false,
   fileName: '', zip: null, sheetPath: '', sheetXml: '',
-  headers: [], colLetters: [], has: {}, attr: {}, skuTotal: 0, rows: [], orig: [], undo: [],
+  headers: [], colLetters: [], attrs: [], onlyNeed: false, skuTotal: 0, rows: [], orig: [], undo: [],
   filter: '', view: [], page: 1, pageSize: 50,
   bulk: { open: false, collapsed: false, col: COL_NAME, mode: 'replace',
           matches: [], idx: 0, counts: [], rowsCount: 0, kws: [], opts: {}, pos: 'before' },
@@ -93,8 +89,18 @@ function lengthenName(name, v) {
   }
   return s;
 }
+function hardCut(text) {               // potong paksa di batas kata (atau di karakter ke-255 bila tanpa spasi)
+  const s = text.replace(/\s+/g, ' ').trim();
+  if (s.length <= NAME_MAX) return s;
+  const cut = s.slice(0, NAME_MAX + 1);
+  const sp = cut.lastIndexOf(' ');
+  return tidyName(sp >= NAME_MIN ? cut.slice(0, sp) : s.slice(0, NAME_MAX));
+}
 function suggestName(text, v) {
-  if (text.length > NAME_MAX) return shortenName(text);
+  if (text.length > NAME_MAX) {
+    const nw = shortenName(text);
+    return nw.length >= NAME_MIN && nw.length <= NAME_MAX ? nw : hardCut(text);   // jangan sampai jadi terlalu pendek
+  }
   if (text.trim().length < NAME_MIN) return lengthenName(text, v);
   return text;
 }
@@ -193,31 +199,51 @@ function dvInfo(sheetXml, letter) {
   const mm = /HiddenAttr!\$([A-Z]+)\$1,MATCH\([^,]*,HiddenAttr!\$([A-Z]+)\$1:/.exec(decodeXml(m[1]));
   return mm ? { opt: mm[1], cat: mm[2] } : null;
 }
-function sortOpts(c, list) {
-  const ref = FIXED_OPTS[c];
-  const rank = o => { const i = ref.indexOf(o); return i < 0 ? 99 : i; };
+function sortOpts(list) {
+  const rank = o => { const i = PRIORITY_OPTS.indexOf(o); return i < 0 ? 99 : i; };
   return [...new Set(list)].sort((a, b) => rank(a) - rank(b));
 }
-// pilihan dropdown untuk produk dengan kategori tertentu (null = atribut tidak berlaku)
-function optionsFor(c, category, ctx) {
-  const src = ctx || state;
-  if (!src.has || !src.has[c]) return null;
-  if (src.attr && src.attr[c]) return src.attr[c].get(category) || null;
-  return FIXED_OPTS[c];
+// info atribut untuk satu produk: null = tidak berlaku untuk kategori itu
+function attrInfo(c, category, src) {
+  src = src || state;
+  const a = src.attrs[c - ATTR0];
+  if (!a) return null;
+  const st = a.style ? a.style.get(category) : null;
+  const status = st ? st.get(a.ci) : undefined;
+  if (a.style && status !== 'Mandatory' && status !== 'Optional') return null;
+  const opts = a.opts ? (a.opts.get(category) || null) : null;
+  if (a.opts && !opts && status !== 'Mandatory') return null;
+  return { a, status, opts, mandatory: status === 'Mandatory', custom: a.custom || !opts };
 }
-const defaultFor = opts => opts && (opts.includes(DEFAULTS_BY_OPTS(opts)) ? DEFAULTS_BY_OPTS(opts) : opts[0]);
-function DEFAULTS_BY_OPTS(opts) { return opts.includes('Tanpa Garansi') ? 'Tanpa Garansi' : opts.includes('Tidak') ? 'Tidak' : opts[0]; }
+function rowNeedCount(row, src) {
+  src = src || state;
+  let n = 0;
+  for (let k = 0; k < src.attrs.length; k++) {
+    const c = ATTR0 + k;
+    if (row.v[c] !== '') continue;
+    const i = attrInfo(c, row.v[1], src);
+    if (i && i.mandatory) n++;
+  }
+  return n;
+}
+function needStats(src) {
+  let rows = 0, cells = 0;
+  for (const r of (src || state).rows) { const n = rowNeedCount(r, src); if (n) { rows++; cells += n; } }
+  return { rows, cells };
+}
 
 // isi nilai bawaan (Tanpa Garansi / Tidak) untuk sel yang masih kosong; dicatat sebagai perubahan
 function applyDefaults(meta, p) {
   if (meta.defaultsApplied) return false;
   meta.edits = meta.edits || {};
   p.rows.forEach((row, ri) => {
-    for (const c of [COL_WARR, COL_IMP]) {
-      const opts = optionsFor(c, row.v[1], p);
-      const k = ri + ':' + c;
-      if (opts && row.v[c] === '' && !(k in meta.edits)) meta.edits[k] = defaultFor(opts);
-    }
+    p.attrs.forEach((a, k) => {
+      const def = DEFAULTS[a.id];
+      if (!def) return;
+      const c = ATTR0 + k, key = ri + ':' + c;
+      const info = attrInfo(c, row.v[1], p);
+      if (info && info.opts && info.opts.includes(def) && row.v[c] === '' && !(key in meta.edits)) meta.edits[key] = def;
+    });
   });
   meta.defaultsApplied = true;
   meta.changed = Object.keys(meta.edits).length;
@@ -229,84 +255,118 @@ async function parseWorkbook(buf) {
   const wb = parseXml(await zip.file('xl/workbook.xml').async('string'));
   const rels = parseXml(await zip.file('xl/_rels/workbook.xml.rels').async('string'));
   const sheets = [...wb.getElementsByTagName('sheet')];
-  const sh = sheets.find(s => s.getAttribute('name') === 'Template') || sheets[0];
-  const rid = sh.getAttributeNS(NS_R, 'id') || sh.getAttribute('r:id');
-  const rel = [...rels.getElementsByTagName('Relationship')].find(r => r.getAttribute('Id') === rid);
-  const target = rel.getAttribute('Target');
-  const sheetPath = target.startsWith('/') ? target.slice(1) : 'xl/' + target.replace(/^\.\//, '');
+  const pathOf = el => {
+    if (!el) return null;
+    const rid = el.getAttributeNS(NS_R, 'id') || el.getAttribute('r:id');
+    const rel = [...rels.getElementsByTagName('Relationship')].find(r => r.getAttribute('Id') === rid);
+    if (!rel) return null;
+    const t = rel.getAttribute('Target');
+    return t.startsWith('/') ? t.slice(1) : 'xl/' + t.replace(/^\.\//, '');
+  };
+  const sheetPath = pathOf(sheets.find(s => s.getAttribute('name') === 'Template') || sheets[0]);
 
   const ssFile = zip.file('xl/sharedStrings.xml');
   const sst = ssFile ? readSst(await ssFile.async('string')) : [];
   const sheetXml = await zip.file(sheetPath).async('string');
 
-  let keys = null, labels = null, want = null, pos = null;
+  let keys = null, labels = null, instr = null, pos = null, want = null, propCols = [];
+  const layout = () => {
+    if (!keys) throw new Error('Baris 1 (nama kolom) tidak ditemukan');
+    const byKey = {};
+    keys.forEach((k, ci) => { byKey[k] = ci; });
+    pos = SHOW_KEYS.map(k => byKey[k]);
+    if (pos[2] === undefined || pos[3] === undefined) throw new Error('Kolom product_name / product_description tidak ada');
+    propCols = [...keys].filter(([, k]) => k && k.startsWith('product_property/'))
+      .map(([ci, k]) => ({ ci, id: k.split('/')[1] })).sort((a, b) => a.ci - b.ci);
+    want = new Set([...pos.filter(x => x !== undefined), ...propCols.map(x => x.ci)]);
+  };
   const products = [], byId = new Map();
   let skuTotal = 0;
   readRows(sheetXml, sst, (rn, inner) => {
     if (rn === 1 && inner) keys = cellsOf(inner, sst, null);
     else if (rn === 3 && inner) labels = cellsOf(inner, sst, null);
+    else if (rn === 5 && inner) instr = cellsOf(inner, sst, null);
     if (rn < DATA_START || !inner) return;
-    if (!pos) {
-      if (!keys) throw new Error('Baris 1 (nama kolom) tidak ditemukan');
-      const byKey = {};
-      keys.forEach((k, ci) => { byKey[k] = ci; });
-      pos = SHOW_KEYS.map(k => {
-        if (k[0] !== '/') return byKey[k];
-        const e = [...keys].find(([, kk]) => kk && kk.endsWith(k));
-        return e ? e[0] : undefined;
-      });
-      if (pos[2] === undefined || pos[3] === undefined) throw new Error('Kolom product_name / product_description tidak ada');
-      want = new Set(pos.filter(x => x !== undefined));
-    }
+    if (!pos) layout();
     const cells = cellsOf(inner, sst, want);
-    const v = pos.map(ci => (ci === undefined ? '' : (cells.get(ci) || '')));
+    const g = ci => (ci === undefined ? '' : (cells.get(ci) || ''));
+    const v = pos.map(g);
     if (!v[0] && !v[2] && !v[3]) return;
     skuTotal++;
     const key = v[0] ? v[0].trim() : 'r' + rn;
     let p = byId.get(key);
-    if (!p) { p = { n: rn, v: [v[0], v[1], v[2], v[3], v[4], v[5], '1'], rowNums: [rn] }; byId.set(key, p); products.push(p); }
+    if (!p) { p = { n: rn, v: [v[0], v[1], v[2], v[3], '1', ...propCols.map(x => g(x.ci))], rowNums: [rn] }; byId.set(key, p); products.push(p); }
     else { p.rowNums.push(rn); p.v[COL_VAR] = String(p.rowNums.length); }
   });
-  if (!keys) throw new Error('Baris 1 tidak ditemukan');
-  if (!pos) pos = SHOW_KEYS.map(k => { const e = [...keys].find(([, kk]) => kk && (k[0] === '/' ? kk.endsWith(k) : kk === k)); return e ? e[0] : undefined; });
-  const labelOf = (ci, fb) => (ci !== undefined && labels && labels.get(ci)) || fb;
-  const headers = [labelOf(pos[0], 'ID Produk'), labelOf(pos[1], 'Kategori'), labelOf(pos[2], 'Nama produk'), labelOf(pos[3], 'Deskripsi produk'),
-                   labelOf(pos[4], 'Jenis Garansi'), labelOf(pos[5], 'Imported goods'), 'Varian (SKU)'];
-  const colLetters = pos.map(ci => (ci === undefined ? '' : letterOf(ci))).concat(['']);
-  const has = { [COL_WARR]: pos[4] !== undefined, [COL_IMP]: pos[5] !== undefined };
+  if (!pos) layout();
 
-  // pilihan dropdown per kategori, dibaca dari sheet HiddenAttr milik template itu sendiri
-  const attr = { [COL_WARR]: null, [COL_IMP]: null };
+  // aturan wajib/opsional/tidak berlaku per kategori (sheet HiddenStyle)
+  let styleByCat = null;
   try {
-    const haEl = sheets.find(x => x.getAttribute('name') === 'HiddenAttr');
-    const needed = [COL_WARR, COL_IMP].filter(c => has[c]).map(c => ({ c, dv: dvInfo(sheetXml, colLetters[c]) })).filter(x => x.dv);
-    if (haEl && needed.length) {
-      const hrid = haEl.getAttributeNS(NS_R, 'id') || haEl.getAttribute('r:id');
-      const hrel = [...rels.getElementsByTagName('Relationship')].find(r => r.getAttribute('Id') === hrid);
-      const ht = hrel.getAttribute('Target');
-      const hxml = await zip.file(ht.startsWith('/') ? ht.slice(1) : 'xl/' + ht.replace(/^\.\//, '')).async('string');
-      const wantCols = new Set();
-      needed.forEach(x => { wantCols.add(colIdx(x.dv.cat)); wantCols.add(colIdx(x.dv.opt)); });
-      const maps = new Map(needed.map(x => [x.c, new Map()]));
-      readRows(hxml, sst, (rn, inner) => {
+    const sp = pathOf(sheets.find(x => x.getAttribute('name') === 'HiddenStyle'));
+    if (sp) {
+      const sx = await zip.file(sp).async('string');
+      styleByCat = new Map();
+      readRows(sx, sst, (rn, inner) => {
+        if (!inner) return;
+        const cells = cellsOf(inner, sst, null);
+        const cat = cells.get(0);
+        if (!cat) return;
+        const m = new Map();
+        for (const [ci, val] of cells) if (ci > 0 && (val === 'Mandatory' || val === 'Optional' || val === 'Forbid')) m.set(ci, val);
+        styleByCat.set(cat, m);
+      });
+    }
+  } catch (e) { console.warn('HiddenStyle gagal dibaca', e); }
+
+  // kolom atribut yang ditampilkan: wajib di minimal satu kategori produk, + Garansi & Imported goods
+  const cats = new Set(products.map(p => p.v[1]));
+  const sel = [];
+  propCols.forEach((pc, j) => {
+    let mand = false;
+    if (styleByCat) for (const c of cats) { const m = styleByCat.get(c); if (m && m.get(pc.ci) === 'Mandatory') { mand = true; break; } }
+    if (mand || FORCE_ATTR.includes(pc.id)) sel.push({ ...pc, j, mand });
+  });
+  products.forEach(p => { p.v = p.v.slice(0, ATTR0).concat(sel.map(a => p.v[ATTR0 + a.j])); });
+  const attrs = sel.map(a => ({
+    id: a.id, ci: a.ci, letter: letterOf(a.ci), mand: a.mand, style: styleByCat, opts: null,
+    label: (labels && labels.get(a.ci)) || ('Atribut ' + a.id),
+    custom: /kustom/i.test((instr && instr.get(a.ci)) || ''),
+  }));
+
+  // pilihan dropdown per kategori (sheet HiddenAttr), dibaca dari rumus validasi data kolom itu
+  try {
+    const need = attrs.map(a => ({ a, dv: dvInfo(sheetXml, a.letter) })).filter(x => x.dv);
+    const hp = pathOf(sheets.find(x => x.getAttribute('name') === 'HiddenAttr'));
+    if (hp && need.length) {
+      const hx = await zip.file(hp).async('string');
+      const wantCols = new Set(), maps = new Map();
+      need.forEach(x => {
+        wantCols.add(colIdx(x.dv.cat)); wantCols.add(colIdx(x.dv.opt));
+        const k = x.dv.cat + '|' + x.dv.opt;
+        if (!maps.has(k)) maps.set(k, new Map());
+        x.a.opts = maps.get(k);
+      });
+      readRows(hx, sst, (rn, inner) => {
         if (!inner) return;
         const cells = cellsOf(inner, sst, wantCols);
-        for (const x of needed) {
-          const cat = cells.get(colIdx(x.dv.cat)), opt = cells.get(colIdx(x.dv.opt));
+        for (const [k, m] of maps) {
+          const [cc, oc] = k.split('|');
+          const cat = cells.get(colIdx(cc)), opt = cells.get(colIdx(oc));
           if (!cat || !opt) continue;
-          const m = maps.get(x.c);
           if (!m.has(cat)) m.set(cat, []);
           m.get(cat).push(opt);
         }
       });
-      for (const x of needed) {
-        const m = maps.get(x.c);
-        for (const [k, list] of m) m.set(k, sortOpts(x.c, list));
-        attr[x.c] = m;
-      }
+      for (const m of maps.values()) for (const [k, list] of m) m.set(k, sortOpts(list));
     }
-  } catch (e) { console.warn('HiddenAttr gagal dibaca, pakai daftar standar', e); }
-  return { zip, sheetPath, sheetXml, headers, colLetters, has, attr, rows: products, skuTotal, template: keys.get(0) === 'product_id' };
+  } catch (e) { console.warn('HiddenAttr gagal dibaca', e); }
+
+  const labelOf = (ci, fb) => (ci !== undefined && labels && labels.get(ci)) || fb;
+  const headers = [labelOf(pos[0], 'ID Produk'), labelOf(pos[1], 'Kategori'), labelOf(pos[2], 'Nama produk'), labelOf(pos[3], 'Deskripsi produk'),
+                   'Varian (SKU)', ...attrs.map(a => a.label)];
+  const colLetters = [...pos.map(ci => (ci === undefined ? '' : letterOf(ci))), '', ...attrs.map(a => a.letter)];
+  return { zip, sheetPath, sheetXml, headers, colLetters, attrs, rows: products, skuTotal, template: keys.get(0) === 'product_id' };
 }
 
 /* ---------- penyimpanan otomatis (IndexedDB, cadangan: memori) ---------- */
@@ -407,7 +467,7 @@ async function addFiles(list) {
         const p = await parseWorkbook(buf);
         const id = base.toString(36) + i + Math.random().toString(36).slice(2, 6);
         const now = base + i;
-        const meta = { id, ver: 2, name: it.name, size: buf.byteLength, rowsCount: p.rows.length, createdAt: now, updatedAt: now,
+        const meta = { id, ver: 3, name: it.name, size: buf.byteLength, rowsCount: p.rows.length, createdAt: now, updatedAt: now,
                        changed: 0, edits: {}, undo: [], log: [{ t: now, text: 'File diunggah' }], page: 1 };
         if (!p.template) meta.log.push({ t: now, text: 'Format berbeda dari template, tetap ditampilkan' });
         if (applyDefaults(meta, p) && meta.changed) meta.log.push({ t: now, text: `Nilai bawaan Jenis Garansi / Imported goods diisi (${fmt(meta.changed)} sel)` });
@@ -436,7 +496,7 @@ async function activate(id, scroll) {
   if (!buf) { toast('Data file tidak ditemukan.'); return; }
   let p;
   try { p = await parseWorkbook(buf); } catch (e) { console.error(e); toast('Gagal membuka file.'); return; }
-  migrateMeta(meta);
+  migrateMeta(meta, p);
   const filled = applyDefaults(meta, p);
   const orig = p.rows.map(r => r.v.slice());
   for (const [k, val] of Object.entries(meta.edits || {})) {
@@ -444,7 +504,7 @@ async function activate(id, scroll) {
     if (p.rows[ri]) p.rows[ri].v[c] = val;
   }
   Object.assign(state, {
-    onlyBad: false, id, fileName: meta.name, zip: p.zip, sheetPath: p.sheetPath, sheetXml: p.sheetXml, headers: p.headers, colLetters: p.colLetters, has: p.has, attr: p.attr, skuTotal: p.skuTotal,
+    onlyBad: false, id, fileName: meta.name, zip: p.zip, sheetPath: p.sheetPath, sheetXml: p.sheetXml, headers: p.headers, colLetters: p.colLetters, attrs: p.attrs, onlyNeed: false, skuTotal: p.skuTotal,
     rows: p.rows, orig, undo: meta.undo || [], log: meta.log || [], filter: '', page: meta.page || 1,
     saveText: meta.changed ? '✓ Tersimpan otomatis' : '',
   });
@@ -604,39 +664,53 @@ const dateTag = () => { const d = new Date(), p2 = x => String(x).padStart(2, '0
 const orderOf = id => metas.slice().sort((a, b) => a.createdAt - b.createdAt).findIndex(m => m.id === id) + 1;
 const nameFor = id => `Produk-Tiktok-MyOnline-${dateTag()}` + (metas.length > 1 ? `-${orderOf(id)}` : '') + '.xlsx';
 
-function migrateMeta(meta) {          // data lama (format A:I) -> format baru
-  if (meta.ver) return;
-  const e2 = {};
-  for (const [k, val] of Object.entries(meta.edits || {})) {
-    const [ri, c] = k.split(':');
-    if (c === '4') e2[ri + ':' + COL_NAME] = val; else if (c === '6') e2[ri + ':' + COL_DESC] = val;
+function migrateMeta(meta, p) {       // data versi lama -> versi 3 (kolom atribut dinamis)
+  if (!meta.ver) {                    // format A:I lama
+    const e2 = {};
+    for (const [k, val] of Object.entries(meta.edits || {})) {
+      const [ri, c] = k.split(':');
+      if (c === '4') e2[ri + ':' + COL_NAME] = val; else if (c === '6') e2[ri + ':' + COL_DESC] = val;
+    }
+    meta.edits = e2; meta.undo = []; meta.ver = 2;
   }
-  meta.edits = e2; meta.undo = []; meta.ver = 2;
+  if (meta.ver === 2) {               // v2: kolom 4 = Jenis Garansi, 5 = Imported goods
+    const idx = id => { const k = p.attrs.findIndex(a => a.id === id); return k < 0 ? -1 : ATTR0 + k; };
+    const map = { '4': idx('100107'), '5': idx('102254') };
+    const e3 = {};
+    for (const [k, val] of Object.entries(meta.edits || {})) {
+      const [ri, c] = k.split(':');
+      if (c === '4' || c === '5') { if (map[c] >= 0) e3[ri + ':' + map[c]] = val; }
+      else e3[k] = val;
+    }
+    meta.edits = e3; meta.undo = []; meta.ver = 3;
+    meta.changed = Object.keys(e3).length;
+  }
 }
 
 // bahan untuk membuat xlsx: file aktif pakai data langsung, file lain dibaca dari penyimpanan
 async function ctxFor(id) {
   if (id === state.id) return state;
   const meta = metas.find(m => m.id === id);
-  migrateMeta(meta);
   const buf = await st('get', 'blobs', id);
   const p = await parseWorkbook(buf);
-  if (applyDefaults(meta, p)) await st('put', 'files', meta);
+  migrateMeta(meta, p);
+  if (applyDefaults(meta, p) || meta.ver === 3) await st('put', 'files', meta);
   const orig = p.rows.map(r => r.v.slice());
   for (const [k, val] of Object.entries(meta.edits || {})) {
     const [ri, c] = k.split(':').map(Number);
     if (p.rows[ri]) p.rows[ri].v[c] = val;
   }
-  return { zip: p.zip, sheetPath: p.sheetPath, sheetXml: p.sheetXml, rows: p.rows, orig, colLetters: p.colLetters };
+  return { zip: p.zip, sheetPath: p.sheetPath, sheetXml: p.sheetXml, rows: p.rows, orig, colLetters: p.colLetters, attrs: p.attrs };
 }
 
 async function buildXlsx(id) {
   const c = await ctxFor(id);
   const edits = new Map();
   let n = 0, bad = 0;
+  const ecols = [COL_NAME, COL_DESC, ...c.attrs.map((_, k) => ATTR0 + k)];
   c.rows.forEach((row, ri) => {
     if (nameBad(row.v[COL_NAME])) bad++;
-    for (const col of EDIT_COLS) {
+    for (const col of ecols) {
       if (row.v[col] === c.orig[ri][col]) continue;
       n++;
       for (const rn of row.rowNums) edits.set(c.colLetters[col] + rn, row.v[col]);
@@ -644,7 +718,7 @@ async function buildXlsx(id) {
   });
   c.zip.file(c.sheetPath, applyEditsXml(c.sheetXml, edits));
   const blob = await c.zip.generateAsync({ type: 'blob', compression: 'DEFLATE', mimeType: XLSX_MIME });
-  return { blob, n, bad };
+  return { blob, n, bad, need: needStats(c).rows };
 }
 
 function saveBlob(blob, name) {
@@ -685,10 +759,12 @@ async function downloadIds(ids) {
       }
     }
     const totalN = res.reduce((a, r) => a + r.n, 0);
+    const needTotal = res.reduce((a, r) => a + r.need, 0);
     const badFiles = res.filter(r => r.bad), totalBad = badFiles.reduce((a, r) => a + r.bad, 0);
     toast((res.length === 1 ? `Diunduh: ${label} (${fmt(totalN)} sel berubah)` : `${res.length} file diunduh dalam ${label}`) +
           (totalBad ? ` ⚠ ${fmt(totalBad)} nama produk tidak valid (maks ${NAME_MAX} karakter)` +
-                      (badFiles.length > 1 ? ` di ${badFiles.length} file` : '') + ' — TikTok bisa menolaknya.' : ''));
+                      (badFiles.length > 1 ? ` di ${badFiles.length} file` : '') + ' — TikTok bisa menolaknya.' : '') +
+          (needTotal ? ` ⚠ ${fmt(needTotal)} produk masih punya atribut wajib yang kosong.` : ''));
   } catch (err) {
     console.error(err); toast('Gagal menyiapkan file unduhan.');
   } finally { downloading = false; }
@@ -756,6 +832,7 @@ function applyFilter(keepPage) {
   state.view = [];
   state.rows.forEach((r, ri) => {
     if (state.onlyBad && !nameBad(r.v[COL_NAME])) return;
+    if (state.onlyNeed && !rowNeedCount(r)) return;
     if (!q || r.v.some(v => v.toLowerCase().includes(q))) state.view.push(ri);
   });
   const pages = Math.max(1, Math.ceil(state.view.length / state.pageSize));
@@ -790,28 +867,29 @@ function segmentsHtml(text, ms, cur, stripTags) {
   return html;
 }
 
-function allSelect(c) {
-  if (!state.has[c]) return '';
-  const set = new Set();
-  state.rows.forEach(r => (optionsFor(c, r.v[1]) || []).forEach(o => set.add(o)));
-  if (!set.size) return '';
-  return `<select class="allsel" data-c="${c}" aria-label="Atur semua"><option value="">Atur semua…</option>` +
-         sortOpts(c, [...set]).map(o => `<option value="${esc(o)}">${esc(o)}</option>`).join('') + '</select>';
-}
-function ddCell(row, c, changed) {
-  const opts = optionsFor(c, row.v[1]);
-  const cls = `c-${c} dd-td${changed ? ' changed' : ''}`;
-  if (!opts) return `<td class="${cls}"><span class="na" title="Atribut ini tidak berlaku untuk kategori ini">—</span></td>`;
+function attrCell(row, c, changed) {
+  const info = attrInfo(c, row.v[1]);
+  const base = `c-${c} c-attr dd-td${changed ? ' changed' : ''}`;
+  if (!info) return `<td class="${base}"><span class="na" title="Atribut ini tidak berlaku untuk kategori ini">—</span></td>`;
   const cur = row.v[c];
-  const list = cur === '' || opts.includes(cur) ? opts : [...opts, cur];
-  return `<td class="${cls}"><select class="dd" data-c="${c}">` + (cur === '' ? '<option value="" selected>— pilih —</option>' : '') +
-         list.map(o => `<option value="${esc(o)}"${o === cur ? ' selected' : ''}>${esc(o)}</option>`).join('') + '</select></td>';
+  const need = info.mandatory && cur === '';
+  const cls = base + (need ? ' need' : '');
+  const tag = info.mandatory ? `<span class="req${need ? ' miss' : ''}">${need ? 'wajib diisi' : 'wajib'}</span>` : '';
+  const opts = info.opts;
+  if (opts && opts.length <= 12) {
+    const list = cur === '' || opts.includes(cur) ? opts : [...opts, cur];
+    return `<td class="${cls}"><select class="dd" data-c="${c}">` + (cur === '' ? '<option value="" selected>— pilih —</option>' : '') +
+           list.map(o => `<option value="${esc(o)}"${o === cur ? ' selected' : ''}>${esc(o)}</option>`).join('') +
+           (info.custom ? '<option value="__custom">✎ Isi sendiri…</option>' : '') + `</select>${tag}</td>`;
+  }
+  return `<td class="${cls}"><button type="button" class="pickbtn${cur ? '' : ' empty'}" data-c="${c}">${cur ? esc(cur) : 'Pilih…'}</button>${tag}</td>`;
 }
 
 function badCount() { let n = 0; for (const r of state.rows) if (nameBad(r.v[COL_NAME])) n++; return n; }
 
 function renderTable() {
   if (state.onlyBad && !badCount()) { state.onlyBad = false; applyFilter(true); return; }
+  if (state.onlyNeed && !needStats().rows) { state.onlyNeed = false; applyFilter(true); return; }
   const b = state.bulk;
   const byRow = new Map();
   if (b.open) b.matches.forEach(m => { (byRow.get(m.ri) || byRow.set(m.ri, []).get(m.ri)).push(m); });
@@ -825,14 +903,15 @@ function renderTable() {
   const slice = state.view.slice(from, from + state.pageSize);
 
   let h = '<thead><tr><th class="rn">#</th>';
+  const ORDER = displayOrder();
   ORDER.forEach(i => {
     const t = state.headers[i];
-    let extra = '';
-    if (i === COL_WARR || i === COL_IMP) extra = allSelect(i);
-    h += `<th class="c-${i}">${state.colLetters[i] ? `<small>${state.colLetters[i]}</small>` : ''}${esc(t)}${extra}</th>`;
+    const a = i >= ATTR0 ? state.attrs[i - ATTR0] : null;
+    const extra = a ? `<button type="button" class="allbtn" data-allc="${i}">Atur semua…</button>` : '';
+    h += `<th class="c-${i}${a ? ' c-attr' : ''}">${state.colLetters[i] ? `<small>${state.colLetters[i]}</small>` : ''}${esc(t)}${a && a.mand ? ' <b class="star">*</b>' : ''}${extra}</th>`;
   });
   h += '</tr></thead><tbody>';
-  if (!slice.length) h += `<tr class="emptyrow"><td colspan="${COLS + 1}">Tidak ada baris yang cocok.</td></tr>`;
+  if (!slice.length) h += `<tr class="emptyrow"><td colspan="${state.attrs.length + 6}">Tidak ada baris yang cocok.</td></tr>`;
   for (const ri of slice) {
     const row = state.rows[ri];
     const isCur = cur && cur.ri === ri;
@@ -840,7 +919,7 @@ function renderTable() {
     for (const c of ORDER) {
       const raw = row.v[c];
       const changed = raw !== state.orig[ri][c];
-      if (c === COL_WARR || c === COL_IMP) { h += ddCell(row, c, changed); continue; }
+      if (c >= ATTR0) { h += attrCell(row, c, changed); continue; }
       let inner;
       const ms = (b.open && c === b.col && byRow.get(ri)) || null;
       if (ms) inner = segmentsHtml(raw, ms, cur, c === COL_DESC && !showRaw);
@@ -865,13 +944,14 @@ function renderTable() {
   wrap.scrollLeft = sl; wrap.scrollTop = st;
 
   renderPager(total, pages, from, slice.length);
-  const ch = changedCount(), bad = badCount();
+  const ch = changedCount(), bad = badCount(), nd = needStats();
   $('#statLine').innerHTML =
     `<span><b>${fmt(state.rows.length)}</b> produk</span>` +
     (state.filter ? `<span>cocok pencarian: <b>${fmt(total)}</b></span>` : '') +
     `<span>sel berubah: <b class="${ch ? 'chg' : ''}">${fmt(ch)}</b></span>` +
     (bad ? `<button type="button" class="warnchip fix" id="btnFixAll">✨ Sesuaikan semua</button>` : '') +
     (bad ? `<button type="button" class="warnchip" id="btnBad">⚠ ${fmt(bad)} nama tidak valid (maks ${NAME_MAX}, min ${NAME_MIN} karakter) · ${state.onlyBad ? 'tampilkan semua' : 'lihat'}</button>` : '') +
+    (nd.rows ? `<button type="button" class="warnchip need" id="btnNeed">⚠ ${fmt(nd.rows)} produk: atribut wajib belum diisi (${fmt(nd.cells)} sel) · ${state.onlyNeed ? 'tampilkan semua' : 'lihat'}</button>` : '') +
     `<span id="saveStat" class="save">${esc(state.saveText || '')}</span>`;
   $('#fiMeta').textContent = `${fmt(state.rows.length)} produk · ${fmt(state.skuTotal)} baris SKU`;
 }
@@ -1169,6 +1249,86 @@ function textToHtml(text, orig) {
     .map(l => '<p>' + (l.trim() ? esc(l).replace(/&quot;/g, '"') : '<br>') + '</p>').join('');
   return paras + imgs.join('');
 }
+const pk = { mode: 'one', ri: 0, c: 0, opts: [], custom: false };
+function openPicker(mode, c, ri) {
+  const a = state.attrs[c - ATTR0];
+  if (!a) return;
+  pk.mode = mode; pk.c = c; pk.ri = ri;
+  let opts, custom;
+  if (mode === 'one') {
+    const info = attrInfo(c, state.rows[ri].v[1]);
+    opts = info && info.opts ? info.opts : []; custom = info ? info.custom : true;
+  } else {
+    const set = new Set(); let cu = false;
+    state.rows.forEach(r => { const i = attrInfo(c, r.v[1]); if (!i) return; if (i.opts) i.opts.forEach(o => set.add(o)); if (i.custom) cu = true; });
+    opts = sortOpts([...set]); custom = cu || !opts.length;
+  }
+  pk.opts = opts; pk.custom = custom;
+  $('#pkTitle').textContent = a.label + (mode === 'all' ? ' — atur semua produk' : '');
+  $('#pkSub').textContent = mode === 'one'
+    ? `Baris ${state.rows[ri].n} · ${state.rows[ri].v[COL_NAME].slice(0, 70)}`
+    : `${fmt(state.rows.length)} produk · hanya produk yang atribut ini berlaku untuknya`;
+  $('#pkBlankRow').classList.toggle('hidden', mode !== 'all');
+  $('#pkCustomRow').classList.toggle('hidden', !custom);
+  $('#pkCustom').value = '';
+  $('#pkSearch').value = '';
+  $('#pkSearch').classList.toggle('hidden', opts.length <= 8);
+  $('#pkClear').classList.toggle('hidden', mode === 'one' && state.rows[ri].v[c] === '');
+  // saran: pilihan yang namanya muncul di nama produk
+  let sug = [];
+  if (mode === 'one' && opts.length > 8) {
+    const nm = state.rows[ri].v[COL_NAME].toLowerCase();
+    const wordAt = (s, w) => {
+      let i = s.indexOf(w);
+      while (i >= 0) {
+        const b = s[i - 1], n2 = s[i + w.length];
+        if (!(b && WORD.test(b)) && !(n2 && WORD.test(n2))) return true;
+        i = s.indexOf(w, i + 1);
+      }
+      return false;
+    };
+    sug = opts.filter(o => o.length >= 3 && wordAt(nm, o.toLowerCase())).sort((x, y) => y.length - x.length).slice(0, 8);
+  }
+  $('#pkSugRow').classList.toggle('hidden', !sug.length);
+  $('#pkSug').innerHTML = sug.map(o => `<button type="button" class="kw" data-v="${esc(o)}">${esc(o)}</button>`).join('');
+  pkRender();
+  $('#pickModal').classList.remove('hidden');
+}
+function closePicker() { $('#pickModal').classList.add('hidden'); }
+function pkRender() {
+  const q = $('#pkSearch').value.trim().toLowerCase();
+  const cur = pk.mode === 'one' ? state.rows[pk.ri].v[pk.c] : '';
+  const hits = q ? pk.opts.filter(o => o.toLowerCase().includes(q)) : pk.opts;
+  const shown = hits.slice(0, 120);
+  $('#pkList').innerHTML = shown.map(o => `<button type="button" class="pk-item${o === cur ? ' on' : ''}" data-v="${esc(o)}">${esc(o)}</button>`).join('') +
+    (hits.length > shown.length ? `<div class="pk-more">…${fmt(hits.length - shown.length)} pilihan lagi. Ketik untuk mempersempit.</div>` : '') +
+    (!hits.length ? `<div class="pk-more">${pk.opts.length ? 'Tidak ada yang cocok.' : 'Tidak ada daftar pilihan — ketik nilainya sendiri.'}</div>` : '');
+}
+function pkChoose(val) {
+  const c = pk.c, label = state.attrs[c - ATTR0].label, rec = [];
+  if (pk.mode === 'one') {
+    setCell(pk.ri, c, val, rec);
+    logAdd(`${label} baris ${state.rows[pk.ri].n}: ${val || '(dikosongkan)'}`);
+    pushUndo(rec); closePicker(); afterEdit();
+    return;
+  }
+  const onlyBlank = $('#pkBlank').checked;
+  let n = 0;
+  state.rows.forEach((row, ri) => {
+    const i = attrInfo(c, row.v[1]);
+    if (!i) return;
+    if (val !== '' && !((i.opts && i.opts.includes(val)) || i.custom)) return;
+    if (onlyBlank && row.v[c] !== '') return;
+    if (row.v[c] === val) return;
+    setCell(ri, c, val, rec); n++;
+  });
+  closePicker();
+  if (!n) { toast('Tidak ada produk yang perlu diubah.'); return; }
+  logAdd(`Atur semua ${label}: ${val || '(dikosongkan)'} (${fmt(n)} produk)`);
+  pushUndo(rec); afterEdit();
+  toast(`${label} → "${val || 'kosong'}" untuk ${fmt(n)} produk.`, 'Undo', undo);
+}
+
 function afterEdit() {
   if (state.bulk.open) recompute('keep'); else renderTable();
 }
@@ -1189,7 +1349,7 @@ function fixAll() {
     const old = row.v[COL_NAME];
     if (!nameBad(old)) return;
     const nw = suggestName(old, row.v);
-    if (nw !== old) { setCell(ri, COL_NAME, nw, rec); n++; }
+    if (nw !== old && (!nameBad(nw) || (old.length > NAME_MAX && nw.length < old.length))) { setCell(ri, COL_NAME, nw, rec); n++; }
   });
   if (!n) { toast('Tidak ada saran otomatis. Edit manual ya.'); return; }
   logAdd(`Sesuaikan otomatis ${fmt(n)} nama produk (maks ${NAME_MAX} / min ${NAME_MIN} karakter)`);
@@ -1305,23 +1465,32 @@ function bind() {
   };
   $('#table').addEventListener('change', e => {
     const t = e.target;
-    if (t.classList.contains('dd')) {
-      const ri = +t.closest('tr').dataset.ri, c = +t.dataset.c, rec = [];
-      setCell(ri, c, t.value, rec);
-      logAdd(`${state.headers[c]} baris ${state.rows[ri].n}: ${t.value}`);
-      pushUndo(rec); afterEdit();
-    } else if (t.classList.contains('allsel')) {
-      const c = +t.dataset.c, v = t.value;
-      if (!v) return;
-      const rec = []; let n = 0;
-      state.rows.forEach((row, ri) => { const o = optionsFor(c, row.v[1]); if (o && o.includes(v) && row.v[c] !== v) { setCell(ri, c, v, rec); n++; } });
-      if (n) { logAdd(`Atur semua ${state.headers[c]}: ${v} (${fmt(n)} produk)`); pushUndo(rec); toast(`${state.headers[c]} → "${v}" untuk ${fmt(n)} produk.`, 'Undo', undo); }
-      else toast('Semua produk sudah memakai nilai itu.');
-      afterEdit();
-    }
+    if (!t.classList.contains('dd')) return;
+    const ri = +t.closest('tr').dataset.ri, c = +t.dataset.c;
+    if (t.value === '__custom') { openPicker('one', c, ri); afterEdit(); return; }
+    const rec = [];
+    setCell(ri, c, t.value, rec);
+    logAdd(`${state.headers[c]} baris ${state.rows[ri].n}: ${t.value}`);
+    pushUndo(rec); afterEdit();
   });
+  $('#table').addEventListener('click', e => {
+    const pb = e.target.closest('.pickbtn');
+    if (pb) return openPicker('one', +pb.dataset.c, +pb.closest('tr').dataset.ri);
+    const ab = e.target.closest('.allbtn');
+    if (ab) openPicker('all', +ab.dataset.allc);
+  });
+  // pop up pilihan (cari / pilih / isi sendiri)
+  $('#pkSearch').addEventListener('input', pkRender);
+  $('#pkClose').onclick = $('#pkCancel').onclick = closePicker;
+  $('#pkClear').onclick = () => pkChoose('');
+  $('#pkUse').onclick = () => { const v = $('#pkCustom').value.trim(); if (v) pkChoose(v); };
+  $('#pkCustom').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); $('#pkUse').click(); } });
+  $('#pkList').addEventListener('click', e => { const it = e.target.closest('[data-v]'); if (it) pkChoose(it.dataset.v); });
+  $('#pkSug').addEventListener('click', e => { const it = e.target.closest('[data-v]'); if (it) pkChoose(it.dataset.v); });
+  $('#pickModal').addEventListener('click', e => { if (e.target.id === 'pickModal') closePicker(); });
   $('#statLine').addEventListener('click', e => {
     if (e.target.closest('#btnFixAll')) return fixAll();
+    if (e.target.closest('#btnNeed')) { state.onlyNeed = !state.onlyNeed; applyFilter(); return; }
     if (!e.target.closest('#btnBad')) return;
     state.onlyBad = !state.onlyBad; applyFilter();
   });
@@ -1336,7 +1505,7 @@ function bind() {
   if (isStandalone()) $('#btnInstall').classList.add('hidden');
 
   document.addEventListener('keydown', e => {
-    if (e.key === 'Escape') { closeCell(); help.classList.add('hidden'); hist.classList.add('hidden'); $('#dlModal').classList.add('hidden'); }
+    if (e.key === 'Escape') { closeCell(); closePicker(); help.classList.add('hidden'); hist.classList.add('hidden'); $('#dlModal').classList.add('hidden'); }
     if (state.bulk.open && e.target.tagName !== 'TEXTAREA' && (e.altKey)) {
       if (e.key === 'ArrowRight') goTo(state.bulk.idx + 1);
       if (e.key === 'ArrowLeft') goTo(state.bulk.idx - 1);
@@ -1373,5 +1542,5 @@ function bind() {
 bind();
 init();
 // untuk pengujian
-window.__MO = { state, addFiles, recompute, applyBulk, downloadXlsx };
+window.__MO = { suggestName, nameBad, attrInfo, metas: () => metas, state, addFiles, recompute, applyBulk, downloadXlsx };
 })();

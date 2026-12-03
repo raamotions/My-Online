@@ -175,6 +175,31 @@
   </div>
 </div>
 
+<!-- PILIH NILAI ATRIBUT -->
+<div id="pickModal" class="modal hidden" role="dialog" aria-modal="true">
+  <div class="modal-box">
+    <div class="modal-head">
+      <div class="sheet-title"><strong id="pkTitle">Pilih nilai</strong><span id="pkSub" class="muted"></span></div>
+      <button id="pkClose" class="icon-btn" type="button" aria-label="Tutup">✕</button>
+    </div>
+    <label class="chk hidden" id="pkBlankRow"><input type="checkbox" id="pkBlank" checked> Hanya yang masih kosong</label>
+    <div class="field hidden" id="pkSugRow">
+      <span class="lbl">Saran (ada di nama produk)</span>
+      <div class="kwlist" id="pkSug"></div>
+    </div>
+    <input id="pkSearch" class="input" type="search" placeholder="Cari pilihan…" autocomplete="off">
+    <div id="pkList" class="pk-list"></div>
+    <div class="field hidden" id="pkCustomRow">
+      <span class="lbl">Atau isi nilai sendiri</span>
+      <div class="pk-custom"><input id="pkCustom" class="input" type="text" placeholder="Ketik nilai…" autocomplete="off"><button id="pkUse" class="btn primary" type="button">Pakai</button></div>
+    </div>
+    <div class="modal-foot">
+      <button id="pkClear" class="btn ghost" type="button">Kosongkan</button>
+      <button id="pkCancel" class="btn ghost" type="button">Batal</button>
+    </div>
+  </div>
+</div>
+
 <!-- PILIH FILE UNDUH -->
 <div id="dlModal" class="modal hidden" role="dialog" aria-modal="true">
   <div class="modal-box">
